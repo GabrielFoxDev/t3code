@@ -103,6 +103,8 @@ import * as McpSessionRegistry from "./McpSessionRegistry.ts";
 import * as PreviewAutomationBroker from "./PreviewAutomationBroker.ts";
 import * as OrchestratorHandlers from "./toolkits/orchestrator/handlers.ts";
 import { OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
+import * as MicrosandboxServerService from "../microsandbox/MicrosandboxServerService.ts";
+import * as MicrosandboxToolkitModule from "../microsandbox/MicrosandboxToolkit.ts";
 import * as PreviewHandlers from "./toolkits/preview/handlers.ts";
 import {
   PreviewSnapshotTool,
@@ -1737,6 +1739,22 @@ export const layerMcpTransport = <RA, RE, RR>(registrations: Layer.Layer<RA, RE,
     registrations,
   }).pipe(Layer.provide(layerMcpAuthMiddleware));
 
+const layerMicrosandboxToolkit = Layer.unwrap(
+  Effect.map(Effect.serviceOption(MicrosandboxServerService.MicrosandboxServerService), (svc) =>
+    Option.isSome(svc)
+      ? McpServer.toolkit(MicrosandboxToolkitModule.MicrosandboxToolkit).pipe(
+          Layer.provide(
+            MicrosandboxToolkitModule.layer.pipe(
+              Layer.provide(
+                Layer.succeed(MicrosandboxServerService.MicrosandboxServerService, svc.value),
+              ),
+            ),
+          ),
+        )
+      : Layer.empty,
+  ),
+);
+
 /** Every tool the T3 MCP server advertises. AgentContextBudget.test.ts measures this set. */
 export const layerTools = Layer.mergeAll(
   layerPreviewToolkit,
@@ -1749,6 +1767,7 @@ export const layerTools = Layer.mergeAll(
   layerEnvironmentToolkit,
   layerThemeToolkit,
   layerHomeWidgetToolkit,
+  layerMicrosandboxToolkit,
   layerPreviewControlsRegistration,
   layerWorktreeToolkitRegistration,
   layerPullRequestsToolkit,

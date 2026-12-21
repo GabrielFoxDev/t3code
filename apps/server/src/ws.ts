@@ -139,12 +139,19 @@ import {
   PersistChatAttachmentsError,
   RpcClientId,
   EnvironmentAuthorizationError,
+  HarnessSandboxRpcError,
+  HubRpcError,
+  MicrosandboxRpcError,
   ThreadId,
   type TerminalMetadataStreamEvent,
   type PullRequestRef,
   WS_METHODS,
   WsRpcGroup,
 } from "@t3tools/contracts";
+import * as HarnessSandbox from "@t3tools/harness-sandbox";
+import * as Microsandbox from "@t3tools/microsandbox";
+import * as SessionHub from "@t3tools/session-hub";
+import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   HttpRouter,
   HttpServerRequest,
@@ -155,6 +162,9 @@ import { RpcGroup, RpcSerialization, RpcServer } from "effect/rpc";
 
 import * as CheckpointDiffQuery from "./checkpointing/CheckpointDiffQuery.ts";
 import * as CheckpointStore from "./checkpointing/CheckpointStore.ts";
+import * as CentralHubServerService from "./hub/CentralHubServerService.ts";
+import * as MicrosandboxServerService from "./microsandbox/MicrosandboxServerService.ts";
+import * as T3ProjectFileLoader from "./project/T3ProjectFileLoader.ts";
 import * as NativeChildWorkQuery from "./orchestration-v2/NativeChildWorkQuery.ts";
 import * as ServerConfig from "./config.ts";
 import * as EnvironmentTheme from "./environmentTheme.ts";
@@ -3456,6 +3466,16 @@ const layerWsRpc = (
         const peerThreadRelay = yield* PeerThreadRelay.PeerThreadRelay;
         const peerClientPairing = yield* PeerClientPairing.PeerClientPairing;
         const threadHandoff = yield* ThreadHandoff.ThreadHandoff;
+        const harnessSandboxOpt = yield* Effect.serviceOption(HarnessSandbox.HarnessSandboxService);
+        const microsandboxOpt = yield* Effect.serviceOption(
+          MicrosandboxServerService.MicrosandboxServerService,
+        );
+        const centralHubOpt = yield* Effect.serviceOption(
+          CentralHubServerService.CentralHubServerService,
+        );
+        const projectFileLoaderOpt = yield* Effect.serviceOption(
+          T3ProjectFileLoader.T3ProjectFileLoader,
+        );
         const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
         const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
         const workspaceFolders = yield* WorkspaceFolders.WorkspaceFolders;
@@ -4303,6 +4323,264 @@ const layerWsRpc = (
             Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
               Effect.andThen(peerLinkRequests.answer(input)),
             ),
+          [WS_METHODS.harnessSandboxPreflight]: Effect.fn("ws.harnessSandboxPreflight")(
+            function* (input) {
+              const settings = yield* serverSettings.getSettings.pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new HarnessSandboxRpcError({
+                      code: "settings_unavailable",
+                      message: cause.message,
+                    }),
+                ),
+              );
+              const project =
+                input.projectId === undefined
+                  ? undefined
+                  : Option.getOrUndefined(
+                      yield* projectStore
+                        .get(input.projectId)
+                        .pipe(Effect.orElseSucceed(() => Option.none())),
+                    );
+              const projectRoot = project?.workspaceRoot ?? input.cwd ?? null;
+              const projectFile =
+                Option.isSome(projectFileLoaderOpt) && projectRoot !== null
+                  ? Option.getOrUndefined(
+                      yield* projectFileLoaderOpt.value
+                        .load(projectRoot)
+                        .pipe(Effect.orElseSucceed(() => Option.none())),
+                    )
+                  : undefined;
+              const effectiveSettings = resolveProjectSettings(
+                settings,
+                input.projectId ?? null,
+              ).settings;
+              const resolved = yield* HarnessSandbox.resolveEffectiveHarnessSandboxPolicy({
+                envDefault: effectiveSettings.harnessSandbox,
+                projectOverride:
+                  input.projectId === undefined
+                    ? undefined
+                    : settings.projectSettingsOverrides[input.projectId]?.harnessSandbox,
+                projectFileConstraint: projectFile?.harnessSandbox,
+                projectRoot,
+                cwd: input.cwd ?? projectRoot,
+                attachmentsDir: config.attachmentsDir,
+              }).pipe(Effect.mapError(HarnessSandbox.toRpcError));
+              if (Option.isNone(harnessSandboxOpt)) {
+                return yield* new HarnessSandboxRpcError({
+                  code: "BackendUnavailable",
+                  message: "Harness sandbox service is not initialized.",
+                });
+              }
+              return yield* harnessSandboxOpt.value
+                .preflight({
+                  harnessName: input.harnessName ?? "claude",
+                  policy: resolved.policy,
+                  cwd: input.cwd ?? projectRoot ?? undefined,
+                  projectRoot: projectRoot ?? undefined,
+                  attachmentsDir: config.attachmentsDir,
+                })
+                .pipe(Effect.mapError(HarnessSandbox.toRpcError));
+            },
+          ),
+          [WS_METHODS.microsandboxList]: () =>
+            Option.isSome(microsandboxOpt)
+              ? microsandboxOpt.value.list().pipe(Effect.mapError(Microsandbox.toRpcError))
+              : Effect.fail(
+                  new MicrosandboxRpcError({
+                    code: "DriverUnavailable",
+                    message: "Microsandbox service is not initialized.",
+                  }),
+                ),
+          [WS_METHODS.microsandboxGet]: ({ id }) =>
+            Option.isSome(microsandboxOpt)
+              ? microsandboxOpt.value.get(id).pipe(Effect.mapError(Microsandbox.toRpcError))
+              : Effect.fail(
+                  new MicrosandboxRpcError({
+                    code: "DriverUnavailable",
+                    message: "Microsandbox service is not initialized.",
+                  }),
+                ),
+          [WS_METHODS.microsandboxCreate]: (spec) =>
+            Option.isSome(microsandboxOpt)
+              ? microsandboxOpt.value.create(spec).pipe(Effect.mapError(Microsandbox.toRpcError))
+              : Effect.fail(
+                  new MicrosandboxRpcError({
+                    code: "DriverUnavailable",
+                    message: "Microsandbox service is not initialized.",
+                  }),
+                ),
+          [WS_METHODS.microsandboxStart]: ({ id }) =>
+            Option.isSome(microsandboxOpt)
+              ? microsandboxOpt.value.start(id).pipe(Effect.mapError(Microsandbox.toRpcError))
+              : Effect.fail(
+                  new MicrosandboxRpcError({
+                    code: "DriverUnavailable",
+                    message: "Microsandbox service is not initialized.",
+                  }),
+                ),
+          [WS_METHODS.microsandboxStop]: ({ id, timeoutMs, force }) =>
+            Option.isSome(microsandboxOpt)
+              ? microsandboxOpt.value
+                  .stop(id, {
+                    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+                    ...(force !== undefined ? { force } : {}),
+                  })
+                  .pipe(Effect.mapError(Microsandbox.toRpcError))
+              : Effect.fail(
+                  new MicrosandboxRpcError({
+                    code: "DriverUnavailable",
+                    message: "Microsandbox service is not initialized.",
+                  }),
+                ),
+          [WS_METHODS.microsandboxPause]: ({ id }) =>
+            Option.isSome(microsandboxOpt)
+              ? microsandboxOpt.value.pause(id).pipe(Effect.mapError(Microsandbox.toRpcError))
+              : Effect.fail(
+                  new MicrosandboxRpcError({
+                    code: "DriverUnavailable",
+                    message: "Microsandbox service is not initialized.",
+                  }),
+                ),
+          [WS_METHODS.microsandboxResume]: ({ id }) =>
+            Option.isSome(microsandboxOpt)
+              ? microsandboxOpt.value.resume(id).pipe(Effect.mapError(Microsandbox.toRpcError))
+              : Effect.fail(
+                  new MicrosandboxRpcError({
+                    code: "DriverUnavailable",
+                    message: "Microsandbox service is not initialized.",
+                  }),
+                ),
+          [WS_METHODS.microsandboxRestart]: ({ id }) =>
+            Option.isSome(microsandboxOpt)
+              ? microsandboxOpt.value.restart(id).pipe(Effect.mapError(Microsandbox.toRpcError))
+              : Effect.fail(
+                  new MicrosandboxRpcError({
+                    code: "DriverUnavailable",
+                    message: "Microsandbox service is not initialized.",
+                  }),
+                ),
+          [WS_METHODS.microsandboxDestroy]: ({ id, removeVolumes }) =>
+            Option.isSome(microsandboxOpt)
+              ? microsandboxOpt.value
+                  .destroy(id, removeVolumes !== undefined ? { removeVolumes } : undefined)
+                  .pipe(
+                    Effect.map(() => ({ destroyed: true })),
+                    Effect.mapError(Microsandbox.toRpcError),
+                  )
+              : Effect.fail(
+                  new MicrosandboxRpcError({
+                    code: "DriverUnavailable",
+                    message: "Microsandbox service is not initialized.",
+                  }),
+                ),
+          [WS_METHODS.microsandboxExec]: (input) =>
+            Option.isSome(microsandboxOpt)
+              ? microsandboxOpt.value.exec(input).pipe(Effect.mapError(Microsandbox.toRpcError))
+              : Effect.fail(
+                  new MicrosandboxRpcError({
+                    code: "DriverUnavailable",
+                    message: "Microsandbox service is not initialized.",
+                  }),
+                ),
+          [WS_METHODS.microsandboxCheckpoint]: (input) =>
+            Option.isSome(microsandboxOpt)
+              ? microsandboxOpt.value
+                  .checkpoint(input)
+                  .pipe(Effect.mapError(Microsandbox.toRpcError))
+              : Effect.fail(
+                  new MicrosandboxRpcError({
+                    code: "DriverUnavailable",
+                    message: "Microsandbox service is not initialized.",
+                  }),
+                ),
+          [WS_METHODS.microsandboxFork]: (input) =>
+            Option.isSome(microsandboxOpt)
+              ? microsandboxOpt.value.fork(input).pipe(Effect.mapError(Microsandbox.toRpcError))
+              : Effect.fail(
+                  new MicrosandboxRpcError({
+                    code: "DriverUnavailable",
+                    message: "Microsandbox service is not initialized.",
+                  }),
+                ),
+          [WS_METHODS.hubStatus]: () =>
+            Option.isSome(centralHubOpt)
+              ? centralHubOpt.value.status().pipe(Effect.mapError(SessionHub.toRpcError))
+              : Effect.fail(
+                  new HubRpcError({
+                    code: "NotFound",
+                    message: "Central session hub service is not initialized.",
+                  }),
+                ),
+          [WS_METHODS.hubListEnvironments]: () =>
+            Option.isSome(centralHubOpt)
+              ? centralHubOpt.value.listEnvironments().pipe(Effect.mapError(SessionHub.toRpcError))
+              : Effect.fail(
+                  new HubRpcError({
+                    code: "NotFound",
+                    message: "Central session hub service is not initialized.",
+                  }),
+                ),
+          [WS_METHODS.hubListThreads]: (input) =>
+            Option.isSome(centralHubOpt)
+              ? centralHubOpt.value.listThreads(input).pipe(Effect.mapError(SessionHub.toRpcError))
+              : Effect.fail(
+                  new HubRpcError({
+                    code: "NotFound",
+                    message: "Central session hub service is not initialized.",
+                  }),
+                ),
+          [WS_METHODS.hubGetThread]: ({ environmentId, threadId }) =>
+            Option.isSome(centralHubOpt)
+              ? centralHubOpt.value.getThread(environmentId, threadId).pipe(
+                  Effect.filterOrFail(
+                    (detail): detail is NonNullable<typeof detail> => detail !== null,
+                    () =>
+                      new HubRpcError({
+                        code: "NotFound",
+                        message: `Thread ${threadId} was not found on environment ${environmentId}.`,
+                      }),
+                  ),
+                  Effect.mapError((error) =>
+                    error._tag === "HubRpcError" ? error : SessionHub.toRpcError(error),
+                  ),
+                )
+              : Effect.fail(
+                  new HubRpcError({
+                    code: "NotFound",
+                    message: "Central session hub service is not initialized.",
+                  }),
+                ),
+          [WS_METHODS.hubSearch]: (input) =>
+            Option.isSome(centralHubOpt)
+              ? centralHubOpt.value.search(input).pipe(Effect.mapError(SessionHub.toRpcError))
+              : Effect.fail(
+                  new HubRpcError({
+                    code: "NotFound",
+                    message: "Central session hub service is not initialized.",
+                  }),
+                ),
+          [WS_METHODS.hubMintToken]: (input) =>
+            Option.isSome(centralHubOpt)
+              ? centralHubOpt.value.mintToken(input).pipe(Effect.mapError(SessionHub.toRpcError))
+              : Effect.fail(
+                  new HubRpcError({
+                    code: "NotFound",
+                    message: "Central session hub service is not initialized.",
+                  }),
+                ),
+          [WS_METHODS.hubRevokeToken]: ({ tokenId }) =>
+            Option.isSome(centralHubOpt)
+              ? centralHubOpt.value.revokeToken(tokenId).pipe(
+                  Effect.map((record) => ({ revoked: record.revokedAt !== null })),
+                  Effect.mapError(SessionHub.toRpcError),
+                )
+              : Effect.fail(
+                  new HubRpcError({
+                    code: "NotFound",
+                    message: "Central session hub service is not initialized.",
+                  }),
+                ),
           [WS_METHODS.toolsAgentMcpServers]: () => agentMcpServers.list,
           [WS_METHODS.toolsList]: Effect.fnUntraced(function* (input) {
             const thread =
@@ -5211,6 +5489,30 @@ export const layer = Layer.unwrap(
     const peerThreadRelay = yield* PeerThreadRelay.PeerThreadRelay;
     const peerClientPairing = yield* PeerClientPairing.PeerClientPairing;
     const threadHandoff = yield* ThreadHandoff.ThreadHandoff;
+    const harnessSandboxOpt = yield* Effect.serviceOption(HarnessSandbox.HarnessSandboxService);
+    const microsandboxOpt = yield* Effect.serviceOption(
+      MicrosandboxServerService.MicrosandboxServerService,
+    );
+    const centralHubOpt = yield* Effect.serviceOption(
+      CentralHubServerService.CentralHubServerService,
+    );
+    const projectFileLoaderOpt = yield* Effect.serviceOption(
+      T3ProjectFileLoader.T3ProjectFileLoader,
+    );
+    const layerOptionalExtras = Layer.mergeAll(
+      Option.isSome(harnessSandboxOpt)
+        ? Layer.succeed(HarnessSandbox.HarnessSandboxService, harnessSandboxOpt.value)
+        : Layer.empty,
+      Option.isSome(microsandboxOpt)
+        ? Layer.succeed(MicrosandboxServerService.MicrosandboxServerService, microsandboxOpt.value)
+        : Layer.empty,
+      Option.isSome(centralHubOpt)
+        ? Layer.succeed(CentralHubServerService.CentralHubServerService, centralHubOpt.value)
+        : Layer.empty,
+      Option.isSome(projectFileLoaderOpt)
+        ? Layer.succeed(T3ProjectFileLoader.T3ProjectFileLoader, projectFileLoaderOpt.value)
+        : Layer.empty,
+    );
     const sql = yield* SqlClient.SqlClient;
     return makeWsRoute((connection) =>
       RpcServer.make(ServerWsRpcGroup, WS_RPC_SERVER_OPTIONS).pipe(
@@ -5229,6 +5531,7 @@ export const layer = Layer.unwrap(
                 ),
               ),
             ).pipe(
+              Layer.provide(layerOptionalExtras),
               // Handler-context reporters see only request defects, not server-wide defects.
               Layer.provide(DefectReporter.layer),
               Layer.provide(AcpRegistrySessions.layer),

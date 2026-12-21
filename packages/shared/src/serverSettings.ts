@@ -436,6 +436,9 @@ export function applyServerSettingsPatch(
     usagePriceOverrides: usagePriceOverridesPatch,
     usageModelAliases: usageModelAliasesPatch,
     mcpServers: mcpServersPatch,
+    harnessSandbox: harnessSandboxPatch,
+    centralHub: centralHubPatch,
+    microsandbox: microsandboxPatch,
     removeProjectMcpServer,
     rememberCodexMcpToolApproval,
     revokeCodexMcpToolApprovals,
@@ -717,6 +720,34 @@ export function applyServerSettingsPatch(
     // transport, or keep a variable the client removed.
     ...(mcpServersPatch !== undefined
       ? { mcpServers: mergeSettingsEntries(current.mcpServers, mcpServersPatch) }
+      : {}),
+    ...(harnessSandboxPatch !== undefined ? { harnessSandbox: harnessSandboxPatch } : {}),
+    ...(centralHubPatch !== undefined
+      ? {
+          centralHub: {
+            ...centralHubPatch,
+            ...(centralHubPatch.hubToken !== undefined
+              ? { hubToken: centralHubPatch.hubToken }
+              : current.centralHub.hubToken !== undefined
+                ? { hubToken: current.centralHub.hubToken }
+                : {}),
+          },
+        }
+      : {}),
+    ...(microsandboxPatch !== undefined
+      ? {
+          microsandbox: {
+            ...microsandboxPatch,
+            context: {
+              ...microsandboxPatch.context,
+              ...(microsandboxPatch.context.apiKey !== undefined
+                ? { apiKey: microsandboxPatch.context.apiKey }
+                : current.microsandbox.context.apiKey !== undefined
+                  ? { apiKey: current.microsandbox.context.apiKey }
+                  : {}),
+            },
+          },
+        }
       : {}),
     ...(patch.disabledSkills !== undefined ? { disabledSkills: patch.disabledSkills } : {}),
     ...(patch.sourceControlWriterModelSelection !== undefined

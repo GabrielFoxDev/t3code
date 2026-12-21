@@ -83,3 +83,6 @@ export * from "./settingsSecretValue.ts";
 export * from "./clientRpcPermissions.ts";
 
 export * from "./readAloud.ts";
+export * from "./harnessSandbox.ts";
+export * from "./microsandbox.ts";
+export * from "./sessionHub.ts";

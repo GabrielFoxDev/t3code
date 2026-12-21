@@ -1730,6 +1730,30 @@ const SETTINGS_SEARCH_ITEMS = [
     ],
   },
   {
+    id: "harness-sandbox",
+    environmentOnly: true,
+    title: msg("Harness sandbox"),
+    to: "/settings/connections",
+    targetId: "harness-sandbox",
+    searchTerms: [
+      msg(
+        "os sandbox ai-jail bwrap bubblewrap sandbox-exec seatbelt lockdown private home network allow hosts mask deny dotdirs ports preflight",
+      ),
+    ],
+  },
+  {
+    id: "microsandbox-hub",
+    environmentOnly: true,
+    title: msg("Session hub & microsandboxes"),
+    to: "/settings/connections",
+    targetId: "microsandbox-hub",
+    searchTerms: [
+      msg(
+        "microsandbox microvm persistent vm checkpoint fork central session hub sync search threads offline sandboxes",
+      ),
+    ],
+  },
+  {
     id: "secret-providers",
     title: msg("Secret providers"),
     to: "/settings/secrets",

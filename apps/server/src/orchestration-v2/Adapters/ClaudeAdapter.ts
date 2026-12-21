@@ -110,7 +110,7 @@ import {
   MCP_APP_OUTPUT_KEY,
   mcpAppToolResourceUri,
 } from "@t3tools/shared/mcpApp";
-import { AgentScope } from "@t3tools/shared/AgentScope";
+import { AgentScope, AgentScopeLaunchContext } from "@t3tools/shared/AgentScope";
 import * as LaunchedChild from "../../process/launchedChild.ts";
 import * as ProviderProcesses from "../../process/providerProcesses.ts";
 import * as SpawnWorker from "../../process/SpawnWorker.ts";
@@ -1830,26 +1830,62 @@ export const makeClaudeQueryRunner = (
           ),
         },
       };
-      // The SDK can prepend a scope wrapper to native binaries; script entries run through node.
+      // The SDK can prepend a scope wrapper to native binaries; script entries run through node
+      // unless OS harness sandboxing requires wrapping the runtime invocation too.
       const binaryPath = queryOptions.pathToClaudeCodeExecutable;
+      const launchContext = yield* AgentScopeLaunchContext;
+      const isScriptExecutable =
+        binaryPath !== undefined &&
+        CLAUDE_SCRIPT_EXTENSIONS.some((ext) => binaryPath.endsWith(ext));
+      const sandboxPolicy = launchContext?.harnessSandboxPolicy;
+      const shouldWrapScript = isScriptExecutable && sandboxPolicy?.enabled === true;
+      if (
+        binaryPath === undefined &&
+        sandboxPolicy?.enabled === true &&
+        sandboxPolicy.enforcement === "enforce"
+      ) {
+        return yield* Effect.die(
+          new Error(
+            "Claude harness sandboxing requires an explicit pathToClaudeCodeExecutable so the binary can be wrapped before spawn.",
+          ),
+        );
+      }
       const launch =
-        binaryPath === undefined || CLAUDE_SCRIPT_EXTENSIONS.some((ext) => binaryPath.endsWith(ext))
+        binaryPath === undefined || (isScriptExecutable && !shouldWrapScript)
           ? undefined
-          : yield* agentScope.wrap({
-              command: binaryPath,
-              args: [],
-              name: "claude",
-              threadId: input.untracked ? undefined : input.threadId,
-              env: queryOptions.env,
-            });
+          : yield* agentScope.wrap(
+              shouldWrapScript
+                ? {
+                    command: queryOptions.executable ?? process.execPath,
+                    args: [...(queryOptions.executableArgs ?? []), binaryPath],
+                    name: "claude",
+                    threadId: input.untracked ? undefined : input.threadId,
+                    env: queryOptions.env,
+                    ...(queryOptions.cwd === undefined ? {} : { cwd: queryOptions.cwd }),
+                  }
+                : {
+                    command: binaryPath,
+                    args: [],
+                    name: "claude",
+                    threadId: input.untracked ? undefined : input.threadId,
+                    env: queryOptions.env,
+                    ...(queryOptions.cwd === undefined ? {} : { cwd: queryOptions.cwd }),
+                  },
+            );
       const options =
         launch === undefined || launch.args.length === 0
           ? queryOptions
-          : {
-              ...queryOptions,
-              pathToClaudeCodeExecutable: launch.command,
-              executableArgs: [...launch.args, ...(queryOptions.executableArgs ?? [])],
-            };
+          : shouldWrapScript
+            ? {
+                ...queryOptions,
+                pathToClaudeCodeExecutable: launch.command,
+                executableArgs: [...launch.args],
+              }
+            : {
+                ...queryOptions,
+                pathToClaudeCodeExecutable: launch.command,
+                executableArgs: [...launch.args, ...(queryOptions.executableArgs ?? [])],
+              };
       const unit = launch?.unit;
       const stopScope = unit === undefined ? undefined : () => void runFork(agentScope.stop(unit));
       // Only a CLI that fails before its first message explains itself on

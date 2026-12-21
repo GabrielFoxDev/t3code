@@ -1,6 +1,15 @@
-import { AgentScope } from "@t3tools/shared/AgentScope";
+// oxlint-disable effecttsgo/node-builtin-import -- Fallback t3.json path resolution uses node:path when Path.Path is absent in minimal test layers.
+import * as NodePath from "node:path";
+
+import * as HarnessSandbox from "@t3tools/harness-sandbox";
+import {
+  AgentScope,
+  type AgentScopeLaunchContext,
+  AgentScopeLaunchContext as AgentScopeLaunchContextRef,
+} from "@t3tools/shared/AgentScope";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
+import { T3ProjectFileFromJson } from "@t3tools/shared/t3ProjectFile";
 import {
   CommandId,
   isOrchestrationV2WorkActive,
@@ -19,8 +28,11 @@ import {
   ProviderSessionId,
   type RunId,
   type ServerSettings as ServerSettingsValue,
+  T3_PROJECT_FILE_NAME,
+  type T3ProjectFile,
   ThreadId,
   type OrchestrationV2TurnItem,
+  type ProjectId,
   type ProviderThreadId,
   type ProviderTurnId,
 } from "@t3tools/contracts";
@@ -37,6 +49,7 @@ import * as FiberSet from "effect/FiberSet";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
@@ -47,6 +60,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
+import * as ServerConfig from "../config.ts";
 import { normalizeModelMetricLabel } from "../observability/Attributes.ts";
 import {
   providerSessionsTotal,
@@ -59,6 +73,7 @@ import { ProviderWorkspaceMissingError } from "../provider/Errors.ts";
 import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
 import * as PortScanner from "../preview/PortScanner.ts";
 import * as ProjectService from "../project/ProjectService.ts";
+import * as T3ProjectFileLoader from "../project/T3ProjectFileLoader.ts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import {
   EMPTY_MCP_PROVIDER_SESSION_TOOLS,
@@ -368,6 +383,7 @@ interface LiveSessionEntry {
   /** Scope revocation to recorded credential ids so superseded sessions cannot revoke replacements opened before detach. */
   readonly mcpCredentialIdByThread: ReadonlyMap<ThreadId, string>;
   readonly supportsMultipleProviderThreads: boolean;
+  readonly harnessSandboxPolicyDigest: string;
   readonly viewedIdlePolicy: ProviderAdapter.ViewedIdlePolicy | undefined;
   readonly runtime: ProviderAdapter.ProviderAdapterSessionRuntime;
   readonly exposedRuntime: ProviderAdapter.ProviderAdapterSessionRuntime;
@@ -426,6 +442,42 @@ function releasedRuntimeRequestStatusFor(
 
 function sessionKey(providerSessionId: ProviderSessionId): string {
   return String(providerSessionId);
+}
+
+const decodeT3ProjectFileJson = Schema.decodeEffect(T3ProjectFileFromJson);
+
+function parseLoopbackPort(endpoint: string | undefined): number | null {
+  if (endpoint === undefined) return null;
+  try {
+    const parsed = new URL(endpoint);
+    const port = Number(parsed.port);
+    return Number.isInteger(port) && port > 0 && port <= 65535 ? port : null;
+  } catch {
+    return null;
+  }
+}
+
+function isHarnessSandboxError(cause: unknown): cause is HarnessSandbox.HarnessSandboxError {
+  if (cause === null || typeof cause !== "object" || !("_tag" in cause)) return false;
+  const tag = (cause as { readonly _tag?: unknown })._tag;
+  return (
+    tag === "BackendUnavailable" ||
+    tag === "PreflightBlocked" ||
+    tag === "InvalidPolicy" ||
+    tag === "ManifestWriteFailed" ||
+    tag === "ConfigDrift"
+  );
+}
+
+interface HarnessSandboxOpenPlan {
+  readonly projectId: ProjectId;
+  readonly projectRoot: string | null;
+  readonly cwd: string | null;
+  readonly attachmentsDir: string | null;
+  readonly isWorktree: boolean;
+  readonly policy: HarnessSandbox.ResolvedHarnessSandboxPolicy["policy"];
+  readonly policyDigest: string;
+  readonly projectFileConstraint: T3ProjectFile["harnessSandbox"] | undefined;
 }
 
 function sessionScopedArtifactThreadId(
@@ -522,13 +574,78 @@ export const layerWithOptions = (
     Effect.gen(function* () {
       const registry = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
       const fileSystem = yield* FileSystem.FileSystem;
+      const harnessSandboxScope = yield* Effect.scope;
       const prepareTextCache = yield* DocumentText.makeAttachmentTextPreparer();
       const mcpSessionRegistry = yield* McpSessionRegistry.McpSessionRegistry;
       const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
       /** Unreadable settings must preserve explicit browser-access opt-outs. */
       const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+      const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+      const pathService = yield* Effect.serviceOption(Path.Path);
       const projectService = yield* Effect.serviceOption(ProjectService.ProjectService);
+      const projectFileLoaderOption = yield* Effect.serviceOption(
+        T3ProjectFileLoader.T3ProjectFileLoader,
+      );
+      const harnessSandboxOption = yield* Effect.serviceOption(
+        HarnessSandbox.HarnessSandboxService,
+      );
       const spawner = yield* Effect.serviceOption(ChildProcessSpawner.ChildProcessSpawner);
+      const fallbackProjectFileLoader =
+        Option.isNone(projectFileLoaderOption) && Option.isSome(pathService)
+          ? yield* T3ProjectFileLoader.make.pipe(
+              Effect.provideService(FileSystem.FileSystem, fileSystem),
+              Effect.provideService(Path.Path, pathService.value),
+            )
+          : undefined;
+      const loadProjectFile = (
+        workspaceRoot: string,
+      ): Effect.Effect<Option.Option<T3ProjectFile>> => {
+        if (Option.isSome(projectFileLoaderOption)) {
+          return projectFileLoaderOption.value.load(workspaceRoot);
+        }
+        if (fallbackProjectFileLoader !== undefined) {
+          return fallbackProjectFileLoader.load(workspaceRoot);
+        }
+        const filePath = NodePath.join(workspaceRoot, T3_PROJECT_FILE_NAME);
+        return fileSystem.readFileString(filePath).pipe(
+          Effect.flatMap((raw) => decodeT3ProjectFileJson(raw).pipe(Effect.asSome)),
+          Effect.catch((error) => {
+            if (
+              typeof error === "object" &&
+              error !== null &&
+              "reason" in error &&
+              typeof error.reason === "object" &&
+              error.reason !== null &&
+              "_tag" in error.reason &&
+              error.reason._tag === "NotFound"
+            ) {
+              return Effect.succeed(Option.none<T3ProjectFile>());
+            }
+            return Effect.logWarning("Failed to load t3.json for harness sandbox policy.", {
+              workspaceRoot,
+              filePath,
+              error,
+            }).pipe(Effect.as(Option.none<T3ProjectFile>()));
+          }),
+        );
+      };
+      const getHarnessSandboxService = yield* Effect.cached(
+        Effect.gen(function* () {
+          if (Option.isSome(harnessSandboxOption)) {
+            return harnessSandboxOption;
+          }
+          if (Option.isNone(spawner) || Option.isNone(serverConfig)) {
+            return Option.none<HarnessSandbox.HarnessSandboxServiceShape>();
+          }
+          const context = yield* Layer.build(
+            HarnessSandbox.layer({ stateDir: serverConfig.value.stateDir }),
+          ).pipe(
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner.value),
+            Effect.provideService(Scope.Scope, harnessSandboxScope),
+          );
+          return Option.some(Context.get(context, HarnessSandbox.HarnessSandboxService));
+        }),
+      );
       const withEnvironmentReferences = Effect.fn(
         "ProviderSessionManagerV2.withEnvironmentReferences",
       )(function* (threadId: ThreadId, tools: McpProviderSessionTools) {
@@ -2879,7 +2996,14 @@ export const layerWithOptions = (
         eventSubscribers: LiveSessionEntry["eventSubscribers"],
         preparingCompactions: LiveSessionEntry["preparingCompactions"],
         readyCompactions: LiveSessionEntry["readyCompactions"],
+        launchContext: AgentScopeLaunchContext | undefined,
       ): ProviderAdapter.ProviderAdapterSessionRuntime => {
+        const withLaunchContext = <A, E, R>(
+          effect: Effect.Effect<A, E, R>,
+        ): Effect.Effect<A, E, R> =>
+          launchContext === undefined
+            ? effect
+            : effect.pipe(Effect.provideService(AgentScopeLaunchContextRef, launchContext));
         const providerSessionId = runtime.providerSessionId;
         const prepareCompaction = runtime.prepareCompaction;
         const applyPreparedCompaction = runtime.applyPreparedCompaction;
@@ -3002,7 +3126,7 @@ export const layerWithOptions = (
                 providerInstanceId: runtime.instanceId,
               }),
             ).pipe(
-              Effect.andThen(runtime.ensureThread(input)),
+              Effect.andThen(withLaunchContext(runtime.ensureThread(input))),
               Effect.tap((providerThread) =>
                 markProviderThreadLoaded({
                   providerSessionId,
@@ -3019,7 +3143,7 @@ export const layerWithOptions = (
           resumeThread: (input) => {
             const threadId = input.threadId ?? input.providerThread.appThreadId;
             if (threadId === null || threadId === undefined) {
-              return runtime.resumeThread(input);
+              return withLaunchContext(runtime.resumeThread(input));
             }
             const providerThreadKey = providerThreadLoadKey({
               runtime,
@@ -3048,7 +3172,9 @@ export const layerWithOptions = (
                 isProviderThreadLoaded({ providerSessionId, threadId, providerThreadKey }),
               ),
               Effect.flatMap((loaded) =>
-                loaded ? Effect.succeed(input.providerThread) : runtime.resumeThread(input),
+                loaded
+                  ? Effect.succeed(input.providerThread)
+                  : withLaunchContext(runtime.resumeThread(input)),
               ),
               Effect.tap((providerThread) =>
                 markProviderThreadLoaded({
@@ -3077,7 +3203,7 @@ export const layerWithOptions = (
                 providerInstanceId: runtime.instanceId,
               }),
             ).pipe(
-              Effect.andThen(runtime.forkThread(input)),
+              Effect.andThen(withLaunchContext(runtime.forkThread(input))),
               Effect.tap((providerThread) =>
                 markProviderThreadLoaded({
                   providerSessionId,
@@ -3099,7 +3225,9 @@ export const layerWithOptions = (
             busyTurn(input, () =>
               prepareTextCache(input.message.attachments).pipe(
                 Effect.andThen(agentFeedbackMode),
-                Effect.flatMap((agentFeedback) => runtime.startTurn({ ...input, agentFeedback })),
+                Effect.flatMap((agentFeedback) =>
+                  withLaunchContext(runtime.startTurn({ ...input, agentFeedback })),
+                ),
                 turnMetrics("send", input.modelSelection.model),
               ),
             ),
@@ -3108,7 +3236,7 @@ export const layerWithOptions = (
             : {
                 resumeTurn: (input: ProviderAdapter.ProviderAdapterResumeTurnInput) =>
                   busyTurn(input, () =>
-                    runtime.resumeTurn!(input).pipe(
+                    withLaunchContext(runtime.resumeTurn!(input)).pipe(
                       turnMetrics("resume", input.modelSelection.model),
                     ),
                   ),
@@ -3118,7 +3246,7 @@ export const layerWithOptions = (
             : {
                 compactThread: (input: ProviderAdapter.ProviderAdapterTurnInput) =>
                   busyTurn(input, () =>
-                    runtime.compactThread!(input).pipe(
+                    withLaunchContext(runtime.compactThread!(input)).pipe(
                       turnMetrics("compact", input.modelSelection.model),
                     ),
                   ),
@@ -3130,7 +3258,7 @@ export const layerWithOptions = (
                   Effect.acquireUseRelease(
                     Ref.update(preparingCompactions, (count) => count + 1),
                     () =>
-                      prepareCompaction(input).pipe(
+                      withLaunchContext(prepareCompaction(input)).pipe(
                         // Only an applied or discarded copy says it is done. Pi's extension takes its copy unseen.
                         Effect.tap((prepared) =>
                           prepared === null || applyPreparedCompaction === undefined
@@ -3147,7 +3275,7 @@ export const layerWithOptions = (
             ? {}
             : {
                 applyPreparedCompaction: (input) =>
-                  applyPreparedCompaction(input).pipe(
+                  withLaunchContext(applyPreparedCompaction(input)).pipe(
                     Effect.ensuring(releaseReadyCompaction(input.prepared)),
                   ),
               }),
@@ -3155,14 +3283,16 @@ export const layerWithOptions = (
             ? {}
             : {
                 discardPreparedCompaction: (prepared) =>
-                  discardPreparedCompaction(prepared).pipe(
+                  withLaunchContext(discardPreparedCompaction(prepared)).pipe(
                     Effect.ensuring(releaseReadyCompaction(prepared)),
                   ),
               }),
           steerTurn: (input) =>
             observeActivity(providerSessionId, touchActivity(providerSessionId)).pipe(
               Effect.andThen(prepareTextCache(input.message.attachments)),
-              Effect.andThen(runtime.steerTurn(input).pipe(turnMetrics("steer"))),
+              Effect.andThen(
+                withLaunchContext(runtime.steerTurn(input)).pipe(turnMetrics("steer")),
+              ),
             ),
           // A provider starved of memory can stop answering, so no caller may wait on it unbounded.
           interruptTurn: (input) =>
@@ -3716,6 +3846,90 @@ export const layerWithOptions = (
           ),
         );
 
+      const resolveHarnessSandboxPlan = Effect.fn(
+        "ProviderSessionManagerV2.resolveHarnessSandboxPlan",
+      )(function* (input: {
+        readonly threadId: ThreadId;
+        readonly cwd: string | null;
+        readonly instanceId: ProviderInstanceId;
+        readonly providerSessionId: ProviderSessionId;
+      }): Effect.fn.Return<HarnessSandboxOpenPlan | undefined, ProviderSessionOpenError> {
+        if (Option.isNone(serverSettings)) {
+          return undefined;
+        }
+        const settingsRead = yield* serverSettings.value.getSettings.pipe(Effect.result);
+        if (settingsRead._tag === "Failure") {
+          return undefined;
+        }
+        const settings = settingsRead.success;
+        const thread = yield* projectionStore.getThread(input.threadId).pipe(Effect.option);
+        if (Option.isNone(thread)) {
+          if (settings.harnessSandbox.enabled) {
+            return yield* new ProviderSessionOpenError({
+              instanceId: input.instanceId,
+              providerSessionId: input.providerSessionId,
+              cause: new HarnessSandbox.InvalidPolicy({
+                detail: `Unable to resolve thread ${input.threadId} for harness sandbox policy evaluation.`,
+              }),
+            });
+          }
+          return undefined;
+        }
+        const project = Option.isSome(projectService)
+          ? yield* projectService.value
+              .getById(thread.value.projectId)
+              .pipe(Effect.orElseSucceed(() => Option.none()))
+          : Option.none();
+        const projectRoot = Option.isSome(project) ? project.value.workspaceRoot : input.cwd;
+        const isWorktree =
+          thread.value.worktreePath !== null ||
+          (projectRoot !== null && input.cwd !== null && input.cwd !== projectRoot);
+        const projectFile =
+          projectRoot === null ? Option.none() : yield* loadProjectFile(projectRoot);
+        const projectFileConstraint = Option.isSome(projectFile)
+          ? projectFile.value.harnessSandbox
+          : undefined;
+        const attachmentsDir = Option.isSome(serverConfig)
+          ? serverConfig.value.attachmentsDir
+          : null;
+        const resolved = yield* HarnessSandbox.resolveEffectiveHarnessSandboxPolicy({
+          envDefault: settings.harnessSandbox,
+          projectOverride:
+            settings.projectSettingsOverrides[thread.value.projectId]?.harnessSandbox,
+          projectFileConstraint,
+          projectRoot,
+          cwd: input.cwd,
+          attachmentsDir,
+        }).pipe(
+          Effect.mapError(
+            (cause) =>
+              new ProviderSessionOpenError({
+                instanceId: input.instanceId,
+                providerSessionId: input.providerSessionId,
+                cause,
+              }),
+          ),
+        );
+        if (resolved.warnings.length > 0) {
+          yield* Effect.logWarning("Harness sandbox policy warnings.", {
+            threadId: input.threadId,
+            projectId: thread.value.projectId,
+            policyDigest: resolved.policyDigest,
+            warnings: resolved.warnings,
+          });
+        }
+        return {
+          projectId: thread.value.projectId,
+          projectRoot,
+          cwd: input.cwd,
+          attachmentsDir,
+          isWorktree,
+          policy: resolved.policy,
+          policyDigest: resolved.policyDigest,
+          projectFileConstraint,
+        };
+      });
+
       return ProviderSessionManagerV2.of({
         shutdown,
         checkCompatible: Effect.fn("ProviderSessionManagerV2.checkCompatible")(function* (input) {
@@ -3756,8 +3970,22 @@ export const layerWithOptions = (
                 instanceId: input.modelSelection.instanceId,
                 expectedDriver: input.expectedDriver,
               };
+              const sandboxPlan = yield* resolveHarnessSandboxPlan({
+                threadId: input.threadId,
+                cwd,
+                instanceId: input.modelSelection.instanceId,
+                providerSessionId: input.providerSessionId,
+              });
+              const harnessSandboxPolicyDigest = sandboxPlan?.policyDigest ?? "disabled";
               if (existing !== undefined) {
                 yield* checkDriver(target, existing.runtime.driver);
+                if (existing.harnessSandboxPolicyDigest !== harnessSandboxPolicyDigest) {
+                  return yield* new ProviderSessionOpenError({
+                    instanceId: input.modelSelection.instanceId,
+                    providerSessionId: input.providerSessionId,
+                    cause: `Cannot reuse running ${existing.runtime.driver} session across differing harness sandbox policies (${existing.harnessSandboxPolicyDigest} vs ${harnessSandboxPolicyDigest}).`,
+                  });
+                }
                 const attached = existing.attachedThreadIds.has(input.threadId);
                 if (!attached && !existing.supportsMultipleProviderThreads) {
                   return yield* new ProviderSessionOpenError({
@@ -3792,6 +4020,95 @@ export const layerWithOptions = (
                   dropMcpCredentialReservation(input.threadId, mcpCredentialId);
                 }
               });
+              const releasePreparedMcpOnError = dropReservation.pipe(
+                Effect.andThen(
+                  prepared.issued ? clearMcpSession(input.threadId, mcpCredentialId) : Effect.void,
+                ),
+              );
+              const mcpSession = yield* mcpSessions.read(input.threadId);
+              const mcpPort = parseLoopbackPort(mcpSession?.endpoint);
+              const launchContext: AgentScopeLaunchContext | undefined =
+                sandboxPlan === undefined
+                  ? undefined
+                  : {
+                      projectId: sandboxPlan.projectId,
+                      projectRoot: sandboxPlan.projectRoot,
+                      cwd: sandboxPlan.cwd,
+                      attachmentsDir: sandboxPlan.attachmentsDir,
+                      mcpPort,
+                      extraWritableRoots: undefined,
+                      isWorktree: sandboxPlan.isWorktree,
+                      harnessName: adapter.driver,
+                      harnessSandboxPolicy: sandboxPlan.policy,
+                    };
+              if (
+                sandboxPlan !== undefined &&
+                sandboxPlan.policy.enabled &&
+                sandboxPlan.policy.enforcement === "enforce"
+              ) {
+                const sandboxService = yield* getHarnessSandboxService;
+                if (Option.isNone(sandboxService)) {
+                  yield* releasePreparedMcpOnError;
+                  return yield* new ProviderSessionOpenError({
+                    instanceId: input.modelSelection.instanceId,
+                    providerSessionId: input.providerSessionId,
+                    cause: new HarnessSandbox.BackendUnavailable({
+                      backend: sandboxPlan.policy.backend,
+                      detail: "HarnessSandboxService is unavailable for preflight verification.",
+                    }),
+                  });
+                }
+                const preflightResult = yield* sandboxService.value
+                  .preflight({
+                    harnessName: adapter.driver,
+                    policy: sandboxPlan.policy,
+                    projectRoot: sandboxPlan.projectRoot,
+                    cwd: sandboxPlan.cwd,
+                    attachmentsDir: sandboxPlan.attachmentsDir,
+                    mcpPort,
+                    projectFileConstraint: sandboxPlan.projectFileConstraint,
+                  })
+                  .pipe(Effect.result);
+                if (preflightResult._tag === "Failure") {
+                  yield* releasePreparedMcpOnError;
+                  return yield* new ProviderSessionOpenError({
+                    instanceId: input.modelSelection.instanceId,
+                    providerSessionId: input.providerSessionId,
+                    cause: preflightResult.failure,
+                  });
+                }
+                const preflight = preflightResult.success;
+                if (preflight.warnings.length > 0) {
+                  yield* Effect.logWarning("Harness sandbox preflight warnings.", {
+                    threadId: input.threadId,
+                    projectId: sandboxPlan.projectId,
+                    policyDigest: preflight.policyDigest,
+                    backend: preflight.selectedBackend,
+                    warnings: preflight.warnings,
+                  });
+                }
+                if (!preflight.ready) {
+                  const detail =
+                    preflight.blockers.map((entry) => entry.message).join(" ") ||
+                    "Harness sandbox preflight reported not ready.";
+                  yield* releasePreparedMcpOnError;
+                  return yield* new ProviderSessionOpenError({
+                    instanceId: input.modelSelection.instanceId,
+                    providerSessionId: input.providerSessionId,
+                    cause: new HarnessSandbox.PreflightBlocked({
+                      backend: preflight.selectedBackend ?? sandboxPlan.policy.backend,
+                      blockers: preflight.blockers,
+                      detail,
+                    }),
+                  });
+                }
+                yield* Effect.logInfo("Harness sandbox preflight ready.", {
+                  threadId: input.threadId,
+                  projectId: sandboxPlan.projectId,
+                  policyDigest: preflight.policyDigest,
+                  backend: preflight.selectedBackend,
+                });
+              }
               const sessionScope = yield* Scope.fork(sessionScopes);
               // Keep port discovery scanning while any provider session is open, including ACP/Muse.
               if (Option.isSome(portDiscovery)) {
@@ -3817,66 +4134,69 @@ export const layerWithOptions = (
                   Effect.forkIn(sessionScope),
                 );
               }
-              const runtime = yield* installationGate
-                .execute(
-                  input.modelSelection.instanceId,
-                  adapter.openSession({
-                    threadId: input.threadId,
-                    providerSessionId: input.providerSessionId,
-                    modelSelection: input.modelSelection,
-                    runtimePolicy: input.runtimePolicy,
-                    initialTurnAllowsPromptSuggestions:
-                      input.initialTurnAllowsPromptSuggestions === true,
-                    promptSuggestions: promptSuggestionsEnabled,
-                    backgroundCompaction: backgroundCompactionEnabled,
-                    ...(input.resumeFromSession === undefined
-                      ? {}
-                      : { resumeFromSession: input.resumeFromSession }),
-                    ...(input.initialNativeThreadId === undefined
-                      ? {}
-                      : { initialNativeThreadId: input.initialNativeThreadId }),
-                    ...(input.initialProviderItemIdentityVersion === undefined
-                      ? {}
-                      : {
-                          initialProviderItemIdentityVersion:
-                            input.initialProviderItemIdentityVersion,
-                        }),
-                  }),
-                  requestIdleRelease && adapter.requiresInstallationWhileRunning
-                    ? { scope: sessionScope, requestIdleRelease, closed: sessionClosed }
-                    : undefined,
-                )
-                .pipe(
-                  Effect.provideService(Scope.Scope, sessionScope),
-                  // Bound scope close after cleanup; a wedged finalizer must not hold the open lock or interrupter.
-                  Effect.onError(() =>
-                    dropReservation.pipe(
-                      Effect.andThen(
-                        prepared.issued
-                          ? clearMcpSession(input.threadId, mcpCredentialId)
-                          : Effect.void,
-                      ),
-                      Effect.ensuring(
-                        closeScopeWithin(sessionScope, {
-                          providerSessionId: input.providerSessionId,
-                          reason: "open_failed",
-                        }),
-                      ),
+              const openEffect = installationGate.execute(
+                input.modelSelection.instanceId,
+                adapter.openSession({
+                  threadId: input.threadId,
+                  providerSessionId: input.providerSessionId,
+                  modelSelection: input.modelSelection,
+                  runtimePolicy: input.runtimePolicy,
+                  initialTurnAllowsPromptSuggestions:
+                    input.initialTurnAllowsPromptSuggestions === true,
+                  promptSuggestions: promptSuggestionsEnabled,
+                  backgroundCompaction: backgroundCompactionEnabled,
+                  ...(input.resumeFromSession === undefined
+                    ? {}
+                    : { resumeFromSession: input.resumeFromSession }),
+                  ...(input.initialNativeThreadId === undefined
+                    ? {}
+                    : { initialNativeThreadId: input.initialNativeThreadId }),
+                  ...(input.initialProviderItemIdentityVersion === undefined
+                    ? {}
+                    : {
+                        initialProviderItemIdentityVersion:
+                          input.initialProviderItemIdentityVersion,
+                      }),
+                }),
+                requestIdleRelease && adapter.requiresInstallationWhileRunning
+                  ? { scope: sessionScope, requestIdleRelease, closed: sessionClosed }
+                  : undefined,
+              );
+              const runtime = yield* (
+                launchContext === undefined
+                  ? openEffect
+                  : openEffect.pipe(
+                      Effect.provideService(AgentScopeLaunchContextRef, launchContext),
+                    )
+              ).pipe(
+                Effect.provideService(Scope.Scope, sessionScope),
+                // Bound scope close after cleanup; a wedged finalizer must not hold the open lock or interrupter.
+                Effect.onError(() =>
+                  releasePreparedMcpOnError.pipe(
+                    Effect.ensuring(
+                      closeScopeWithin(sessionScope, {
+                        providerSessionId: input.providerSessionId,
+                        reason: "open_failed",
+                      }),
                     ),
                   ),
-                  Effect.mapError(
-                    (cause) =>
-                      new ProviderSessionOpenError({
-                        instanceId: input.modelSelection.instanceId,
-                        providerSessionId: input.providerSessionId,
-                        cause,
-                      }),
-                  ),
-                  withMetrics({
-                    counter: providerSessionsTotal,
-                    attributes: { provider: adapter.driver, operation: "open" },
-                  }),
-                );
+                ),
+                Effect.catchDefect((defect) =>
+                  isHarnessSandboxError(defect) ? Effect.fail(defect) : Effect.die(defect),
+                ),
+                Effect.mapError(
+                  (cause) =>
+                    new ProviderSessionOpenError({
+                      instanceId: input.modelSelection.instanceId,
+                      providerSessionId: input.providerSessionId,
+                      cause,
+                    }),
+                ),
+                withMetrics({
+                  counter: providerSessionsTotal,
+                  attributes: { provider: adapter.driver, operation: "open" },
+                }),
+              );
               const eventSubscribers = yield* Ref.make<ReadonlyMap<number, SessionSubscriber>>(
                 new Map(),
               );
@@ -3887,6 +4207,7 @@ export const layerWithOptions = (
                 eventSubscribers,
                 preparingCompactions,
                 readyCompactions,
+                launchContext,
               );
               const shared =
                 runtime.providerSession.capabilities.sessions
@@ -3899,6 +4220,7 @@ export const layerWithOptions = (
                     ? new Map()
                     : new Map([[input.threadId, mcpCredentialId]]),
                 supportsMultipleProviderThreads: shared,
+                harnessSandboxPolicyDigest,
                 viewedIdlePolicy: shared ? viewedIdlePolicy : undefined,
                 runtime,
                 exposedRuntime,

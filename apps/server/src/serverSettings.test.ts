@@ -1354,6 +1354,17 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
             maxConcurrentSessions: 2,
           },
         ],
+        microsandbox: {
+          ...DEFAULT_SERVER_SETTINGS.microsandbox,
+          context: {
+            ...DEFAULT_SERVER_SETTINGS.microsandbox.context,
+            apiKey: personal("Microsandbox/apiKey"),
+          },
+        },
+        centralHub: {
+          ...DEFAULT_SERVER_SETTINGS.centralHub,
+          hubToken: personal("Hub/syncToken"),
+        },
       });
 
       // An older client's save echoes a reference it cannot decode as the redacted marker.
@@ -1386,6 +1397,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         elevenlabs: "",
       });
       assert.equal(removed.easDeviceHosts[0]?.accessToken, "");
+      assert.equal(removed.microsandbox.context.apiKey, "");
+      assert.equal(removed.centralHub.hubToken, "");
       assert.deepEqual(Object.keys(removed.secretProviders), ["work"]);
     }).pipe(Effect.provide(layerServerSettingsWithSecrets())),
   );
@@ -1402,6 +1415,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         "simlockDeviceHosts.[].agentToken",
         "usageLimitSources.*.managementKey",
         "textGenerators.*.apiKey",
+        "microsandbox.context.apiKey",
+        "centralHub.hubToken",
       ]);
     }),
   );

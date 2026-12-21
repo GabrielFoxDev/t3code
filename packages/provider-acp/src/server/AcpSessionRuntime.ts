@@ -32,6 +32,7 @@ import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import {
   trackAgentProcess,
   AgentScope,
+  AgentScopeLaunchContext,
   AgentScopeThreadId,
   RAISE_OOM_SCORE_LINE,
 } from "@t3tools/shared/AgentScope";
@@ -1462,15 +1463,29 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
     containedTargetCommand = resolved;
   }
   const agentScope = yield* AgentScope;
+  const launchContext = yield* AgentScopeLaunchContext;
+  const threadId = yield* AgentScopeThreadId;
+  const cgroupSandboxed =
+    linuxCgroupLease !== undefined && launchContext?.harnessSandboxPolicy?.enabled === true
+      ? yield* agentScope.wrap({
+          command: containedTargetCommand,
+          args: spawnCommand.args,
+          name: "acp",
+          threadId,
+          env: commandLookupEnv,
+          cwd: options.spawn.cwd,
+        })
+      : undefined;
   const scopedLaunch =
     linuxCgroupLease !== undefined
-      ? undefined
+      ? cgroupSandboxed
       : yield* agentScope.wrap({
           command: spawnCommand.command,
           args: spawnCommand.args,
           name: "acp",
-          threadId: yield* AgentScopeThreadId,
+          threadId,
           env: commandLookupEnv,
+          cwd: options.spawn.cwd,
         });
   // A shell launch (a Windows .cmd) keeps its command line; its scope can only hold it once it runs.
   const scopedSpawnCommand =
@@ -1486,7 +1501,11 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
     linuxCgroupLease === undefined
       ? scopedSpawnCommand
       : {
-          ...wrapCommandForLinuxCgroup(linuxCgroupLease, containedTargetCommand, spawnCommand.args),
+          ...wrapCommandForLinuxCgroup(
+            linuxCgroupLease,
+            cgroupSandboxed?.command ?? containedTargetCommand,
+            cgroupSandboxed?.args ?? spawnCommand.args,
+          ),
           shell: false,
         };
   const spawnEnvironment =

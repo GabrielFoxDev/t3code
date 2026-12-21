@@ -11,6 +11,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import { AgentScope, AgentScopeThreadId } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { windowsSystem32Path } from "@t3tools/shared/windowsSystem";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
@@ -93,6 +94,8 @@ export interface PiRpcSpawnOptions {
   readonly env: NodeJS.ProcessEnv;
   /** Puts the running Pi in its agent scope, where the platform can only do that after spawn. */
   readonly hold?: ((pid: number) => Effect.Effect<void>) | undefined;
+  /** Set when the caller already wrapped command/args via AgentScope.wrap. */
+  readonly wrapped?: boolean | undefined;
 }
 
 export interface PiRpcConnection {
@@ -222,8 +225,29 @@ export const makePiRpcConnection = Effect.fnUntraced(function* (options: PiRpcSp
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const platform = yield* HostProcess.Platform;
   const scope = yield* Effect.scope;
+  const agentScope = yield* AgentScope;
+  const threadId = yield* AgentScopeThreadId;
 
-  const spawnCommand = yield* resolveSpawnCommand(options.command, [...options.args], {
+  const scopedLaunch = options.wrapped
+    ? undefined
+    : yield* agentScope.wrap({
+        command: options.command,
+        args: options.args,
+        name: "pi",
+        threadId,
+        env: options.env,
+        ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
+      });
+  const scopeUnit = scopedLaunch?.unit;
+  // Register before spawn/terminateProcess so LIFO finalizers reap detached work after terminating Pi.
+  if (scopeUnit !== undefined) {
+    const stopScope = yield* Effect.cached(agentScope.stop(scopeUnit));
+    yield* Scope.addFinalizer(scope, stopScope);
+  }
+  const launchCommand = scopedLaunch?.command ?? options.command;
+  const launchArgs = scopedLaunch?.args ?? options.args;
+
+  const spawnCommand = yield* resolveSpawnCommand(launchCommand, [...launchArgs], {
     env: options.env,
   }).pipe(Effect.mapError((cause) => new PiRpcError({ operation: "spawn", cause })));
   const child = yield* spawner
@@ -298,6 +322,7 @@ export const makePiRpcConnection = Effect.fnUntraced(function* (options: PiRpcSp
 
   // Register teardown immediately after spawn so interrupted setup cannot leak a detached process.
   yield* Scope.addFinalizer(scope, terminateProcess.pipe(Effect.ignore, Effect.uninterruptible));
+  if (scopeUnit !== undefined) yield* agentScope.hold(scopeUnit, Number(child.pid));
   if (options.hold !== undefined) yield* options.hold(Number(child.pid));
 
   const pendingRequests = new Map<string, PendingPiRequest>();

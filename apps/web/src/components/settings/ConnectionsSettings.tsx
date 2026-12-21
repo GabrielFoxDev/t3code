@@ -59,7 +59,9 @@ import { type AddEnvironmentPrefill, addEnvironmentPrefillAtom } from "~/state/l
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
 import { useMediaQuery } from "~/hooks/useMediaQuery";
 import { usePeerLinkHosts } from "~/state/peerLinks";
+import { HarnessSandboxSettings } from "./HarnessSandboxSettings";
 import { LoadBalancingSettings } from "./LoadBalancingSettings";
+import { MicrosandboxHubSettings } from "./MicrosandboxHubSettings";
 import { PullRequestRoutingSettings } from "./PullRequestRoutingSettings";
 import { Input } from "../ui/input";
 import {
@@ -1989,6 +1991,31 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
         : null}
       <LoadBalancingSettings environments={loadBalancingEnvironments} />
       <PullRequestRoutingSettings environments={loadBalancingEnvironments} />
+      {(() => {
+        const connectedHosts = loadBalancingEnvironments.filter(
+          (environment) => environment.connection.phase === "connected",
+        );
+        const sandboxHost =
+          primaryEnvironment?.connection.phase === "connected"
+            ? primaryEnvironment
+            : (connectedHosts[0] ?? null);
+        if (!sandboxHost) return null;
+        const label = connectedHosts.length > 1 ? sandboxHost.label : null;
+        return (
+          <>
+            <HarnessSandboxSettings
+              environmentId={sandboxHost.environmentId}
+              environmentLabel={label}
+              isSearchTarget
+            />
+            <MicrosandboxHubSettings
+              environmentId={sandboxHost.environmentId}
+              environmentLabel={label}
+              isSearchTarget
+            />
+          </>
+        );
+      })()}
     </SettingsPageContainer>
   );
 }
