@@ -529,6 +529,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
             name: "pi",
             threadId: input.threadId,
             env: launch.env,
+            ...(cwd === undefined ? {} : { cwd }),
           });
           // Finalizers run in reverse order: reap detached work after terminating Pi.
           const scopeUnit = scopedLaunch.unit;
@@ -542,6 +543,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
             args: scopedLaunch.args,
             cwd,
             env: launch.env,
+            wrapped: true,
             hold: (pid) =>
               scopeUnit === undefined
                 ? trackAgentProcess(agentScope, connectionScope, pid, "pi", input.threadId)

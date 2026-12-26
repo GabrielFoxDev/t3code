@@ -72,6 +72,39 @@ const lanFlag = Flag.Boolean("lan").pipe(
   ),
   Flag.optional,
 );
+const serverRoleLiterals = ["standalone", "orchestrator", "sandbox"] as const;
+const roleFlag = Flag.Literals("role", serverRoleLiterals).pipe(
+  Flag.withDescription(
+    "Server role: standalone, orchestrator, or sandbox (equivalent to T3CODE_ROLE).",
+  ),
+  Flag.optional,
+);
+const hubUrlFlag = Flag.String("hub-url").pipe(
+  Flag.withDescription("Central session hub base URL (equivalent to T3CODE_HUB_URL)."),
+  Flag.optional,
+);
+const hubTokenFlag = Flag.String("hub-token").pipe(
+  Flag.withDescription("Central session hub bearer token (equivalent to T3CODE_HUB_TOKEN)."),
+  Flag.optional,
+);
+const enableEmbeddedHubFlag = Flag.Boolean("enable-embedded-hub").pipe(
+  Flag.withDescription(
+    "Enable the embedded central session hub on /api/hub/v1/* (equivalent to T3CODE_EMBEDDED_HUB).",
+  ),
+  Flag.optional,
+);
+const sandboxIdFlag = Flag.String("sandbox-id").pipe(
+  Flag.withDescription(
+    "Microsandbox identifier when running as a sandbox (equivalent to T3CODE_SANDBOX_ID).",
+  ),
+  Flag.optional,
+);
+const sandboxNameFlag = Flag.String("sandbox-name").pipe(
+  Flag.withDescription(
+    "Microsandbox name when running as a sandbox (equivalent to T3CODE_SANDBOX_NAME).",
+  ),
+  Flag.optional,
+);
 
 export const sharedServerCommandFlags = {
   mode: modeFlag,
@@ -92,4 +125,10 @@ export const sharedServerCommandFlags = {
   tailscaleServeEnabled: tailscaleServeFlag,
   tailscaleServePort: tailscaleServePortFlag,
   lan: lanFlag,
+  role: roleFlag,
+  hubUrl: hubUrlFlag,
+  hubToken: hubTokenFlag,
+  enableEmbeddedHub: enableEmbeddedHubFlag,
+  sandboxId: sandboxIdFlag,
+  sandboxName: sandboxNameFlag,
 } as const;

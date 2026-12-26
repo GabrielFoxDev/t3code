@@ -169,6 +169,11 @@ import * as ProviderUsageLimitsIngestion from "./provider/ProviderUsageLimitsIng
 import * as UsageLimitSources from "./usage/UsageLimitSources.ts";
 import * as ProjectFaviconResolver from "./project/ProjectFaviconResolver.ts";
 import * as T3ProjectFileLoader from "./project/T3ProjectFileLoader.ts";
+import * as HarnessSandbox from "@t3tools/harness-sandbox";
+import * as CentralHubServerService from "./hub/CentralHubServerService.ts";
+import * as HubEventBridge from "./hub/HubEventBridge.ts";
+import * as MicrosandboxServerService from "./microsandbox/MicrosandboxServerService.ts";
+import * as MicrosandboxHttp from "./microsandbox/http.ts";
 import * as RepositoryIdentityResolver from "./project/RepositoryIdentityResolver.ts";
 import * as WorkspaceEntries from "./workspace/WorkspaceEntries.ts";
 import * as WorkspaceFolders from "./workspace/WorkspaceFolders.ts";
@@ -412,6 +417,12 @@ const layerRelayClient = Layer.unwrap(
 const layerSpawner = SpawnWorker.layerServer.pipe(Layer.provide(NodeServices.layer));
 const layerFileSystem = AsarSafeFileSystem.layer.pipe(Layer.provide(NodeServices.layer));
 
+const embeddedHubHandlerSlot: {
+  current:
+    | ((req: NodeHttp.IncomingMessage, res: NodeHttp.ServerResponse) => Promise<boolean>)
+    | undefined;
+} = { current: undefined };
+
 const layerHttpServer = Layer.unwrap(
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
@@ -435,6 +446,38 @@ const layerHttpServer = Layer.unwrap(
           ),
           () => Ref.getUnsafe(migrationProgress.current),
         );
+        const originalEmit = server.emit.bind(server);
+        server.emit = (event: string, ...args: unknown[]) => {
+          if (event === "request" && embeddedHubHandlerSlot.current !== undefined) {
+            const req = args[0] as NodeHttp.IncomingMessage | undefined;
+            const res = args[1] as NodeHttp.ServerResponse | undefined;
+            const rawUrl = req?.url ?? "";
+            if (req !== undefined && res !== undefined && rawUrl.startsWith("/api/hub/v1")) {
+              void embeddedHubHandlerSlot.current(req, res).then(
+                (handled) => {
+                  if (!handled && !res.headersSent && !res.writableEnded) {
+                    originalEmit("request", req, res);
+                  }
+                },
+                (error: unknown) => {
+                  if (!res.headersSent && !res.writableEnded) {
+                    res.writeHead(500, { "content-type": "application/json" });
+                    res.end(
+                      JSON.stringify({
+                        error: {
+                          code: "internal_error",
+                          message: error instanceof Error ? error.message : String(error),
+                        },
+                      }),
+                    );
+                  }
+                },
+              );
+              return true;
+            }
+          }
+          return originalEmit(event, ...args);
+        };
         if (config.privateNetworkOnly) {
           runSync(closeNonPrivateNetworkConnections(server));
         }
@@ -1018,9 +1061,28 @@ const layerMakeRoutes = Layer.mergeAll(
     ServerBrowserStream.routeLayer,
     PreviewTunnel.routeLayer,
     ServerHttp.layerStaticAndDevRoute,
+    MicrosandboxHttp.layer,
     Ws.layer,
     speechStreamRouteLayer,
     SpeechSynthesisStreams.speechSynthesisAudioRouteLayer,
+  ),
+  // Registers the embedded central hub handler on the raw Node HTTP server for SSE streaming.
+  Layer.effectDiscard(
+    Effect.gen(function* () {
+      const hub = yield* CentralHubServerService.CentralHubServerService;
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          embeddedHubHandlerSlot.current = (req, res) => hub.handleHttpRequest(req, res);
+        }),
+        () =>
+          Effect.sync(() => {
+            embeddedHubHandlerSlot.current = undefined;
+          }),
+      );
+    }),
+  ),
+  HubEventBridge.layer.pipe(
+    Layer.provide(Layer.merge(RuntimeLayer.layerEventSink, ProjectionStoreV2.layer)),
   ),
   McpGatewayHttp.layer.pipe(
     Layer.provide(
@@ -1076,6 +1138,12 @@ const layerMakeRoutes = Layer.mergeAll(
     ),
   ),
   Layer.provide(PreviewBrowser.layer),
+  // Microsandbox lifecycle and Central Session Hub shared across HTTP, WS, MCP, and EventBridge.
+  Layer.provide(
+    MicrosandboxServerService.layer.pipe(
+      Layer.provideMerge(Layer.orDie(CentralHubServerService.layer)),
+    ),
+  ),
   // Links to other environments, shared by clients (WebSocket) and agents (/mcp).
   Layer.provide(
     Layer.mergeAll(PeerForwarding.layer, PeerThreadRelay.layer, PeerClientPairing.layer).pipe(
@@ -1497,6 +1565,8 @@ const layerMakeServer = Layer.unwrap(
       Layer.provideMerge(FetchHttpClient.layer),
       Layer.provide(VcsProcess.layer),
       Layer.provideMerge(AgentScopeLive.layer),
+      Layer.provideMerge(HarnessSandbox.layer({ stateDir: config.stateDir })),
+      Layer.provideMerge(T3ProjectFileLoader.layer),
       Layer.provideMerge(layerPlatformServices),
       Layer.provideMerge(FeatureFlags.layer),
       Layer.provide(Layer.succeed(HostProcess.InvokedAs, invokedAs)),

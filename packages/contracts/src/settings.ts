@@ -80,6 +80,9 @@ import {
   McpServerProjectOverrides,
   McpServers,
 } from "./agentTools.ts";
+import { DEFAULT_HARNESS_SANDBOX_POLICY, HarnessSandboxPolicy } from "./harnessSandbox.ts";
+import { DEFAULT_MICROSANDBOX_SETTINGS, MicrosandboxSettings } from "./microsandbox.ts";
+import { CentralHubConfig, DEFAULT_CENTRAL_HUB_CONFIG } from "./sessionHub.ts";
 
 export const TimestampFormat = Schema.Literals(["locale", "12-hour", "24-hour"]);
 export type TimestampFormat = typeof TimestampFormat.Type;
@@ -1295,6 +1298,7 @@ export const PROJECT_SCOPED_SERVER_SETTING_KEYS = [
   "speechProjectCustomWords",
   "mcpServers",
   "disabledSkills",
+  "harnessSandbox",
 ] as const;
 export type ProjectScopedServerSettingKey = (typeof PROJECT_SCOPED_SERVER_SETTING_KEYS)[number];
 
@@ -1339,6 +1343,7 @@ export const ProjectSettingsOverrides = Schema.Struct({
   // Sparse: merged per name over the environment's value, not a replacement.
   mcpServers: ForwardCompatibleOptional(McpServerProjectOverrides),
   disabledSkills: ForwardCompatibleOptional(DisabledSkillsProjectOverride),
+  harnessSandbox: ForwardCompatibleOptional(HarnessSandboxPolicy),
 } satisfies Record<ProjectScopedServerSettingKey | "providerInstances", unknown>);
 export type ProjectSettingsOverrides = typeof ProjectSettingsOverrides.Type;
 
@@ -1773,6 +1778,18 @@ export const ServerSettings = Schema.Struct({
   ),
   /** Skill names hidden from every agent on this environment. */
   disabledSkills: DisabledSkills.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+  /** Default OS-level harness sandbox policy; projects may override via projectSettingsOverrides. */
+  harnessSandbox: HarnessSandboxPolicy.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_HARNESS_SANDBOX_POLICY)),
+  ),
+  /** Settings for superradcompany/microsandbox persistent microVMs. */
+  microsandbox: MicrosandboxSettings.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_MICROSANDBOX_SETTINGS)),
+  ),
+  /** Settings for the centralized session/thread hub (embedded or remote). */
+  centralHub: CentralHubConfig.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_CENTRAL_HUB_CONFIG)),
+  ),
 });
 export type ServerSettings = typeof ServerSettings.Type;
 
@@ -2495,6 +2512,9 @@ export const ServerSettingsPatch = Schema.Struct({
     Schema.Struct({ projectId: ProjectId, name: McpServerName }),
   ),
   disabledSkills: Schema.optionalKey(DisabledSkills),
+  harnessSandbox: Schema.optionalKey(HarnessSandboxPolicy),
+  microsandbox: Schema.optionalKey(MicrosandboxSettings),
+  centralHub: Schema.optionalKey(CentralHubConfig),
 });
 export type ServerSettingsPatch = typeof ServerSettingsPatch.Type;
 

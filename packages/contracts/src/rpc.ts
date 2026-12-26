@@ -537,6 +537,38 @@ import {
 } from "./sourceControl.ts";
 import { VcsError } from "./vcs.ts";
 import { Project, ProjectMutation, ProjectMutationError } from "./project.ts";
+import {
+  HarnessSandboxPreflightInput,
+  HarnessSandboxPreflightResult,
+  HarnessSandboxRpcError,
+} from "./harnessSandbox.ts";
+import {
+  MicrosandboxCheckpointInput,
+  MicrosandboxDestroyInput,
+  MicrosandboxExecInput,
+  MicrosandboxExecResult,
+  MicrosandboxForkInput,
+  MicrosandboxIdInput,
+  MicrosandboxRecord,
+  MicrosandboxRpcError,
+  MicrosandboxSnapshotRecord,
+  MicrosandboxSpec,
+  MicrosandboxStopInput,
+} from "./microsandbox.ts";
+import {
+  HubEnvironmentRecord,
+  HubGetThreadInput,
+  HubListThreadsInput,
+  HubListThreadsResult,
+  HubMintTokenInput,
+  HubMintTokenResult,
+  HubRevokeTokenInput,
+  HubRpcError,
+  HubSearchQuery,
+  HubSearchResult,
+  HubStatusResult,
+  HubThreadDetail,
+} from "./sessionHub.ts";
 
 export const WS_METHODS = {
   projectsListEntries: "projects.listEntries",
@@ -816,6 +848,29 @@ export const WS_METHODS = {
   subscribeServerLifecycle: "subscribeServerLifecycle",
   subscribeAuthAccess: "subscribeAuthAccess",
   subscribeResourceTelemetry: "subscribeResourceTelemetry",
+
+  harnessSandboxPreflight: "harnessSandbox.preflight",
+
+  microsandboxList: "microsandbox.list",
+  microsandboxGet: "microsandbox.get",
+  microsandboxCreate: "microsandbox.create",
+  microsandboxStart: "microsandbox.start",
+  microsandboxStop: "microsandbox.stop",
+  microsandboxPause: "microsandbox.pause",
+  microsandboxResume: "microsandbox.resume",
+  microsandboxRestart: "microsandbox.restart",
+  microsandboxDestroy: "microsandbox.destroy",
+  microsandboxExec: "microsandbox.exec",
+  microsandboxCheckpoint: "microsandbox.checkpoint",
+  microsandboxFork: "microsandbox.fork",
+
+  hubStatus: "hub.status",
+  hubListEnvironments: "hub.listEnvironments",
+  hubListThreads: "hub.listThreads",
+  hubGetThread: "hub.getThread",
+  hubSearch: "hub.search",
+  hubMintToken: "hub.mintToken",
+  hubRevokeToken: "hub.revokeToken",
 } as const;
 
 const WsServerUpsertKeybindingRpc = Rpc.make(WS_METHODS.serverUpsertKeybinding, {
@@ -2776,7 +2831,147 @@ export class RpcScopeAuthorization extends RpcMiddleware.Service<RpcScopeAuthori
   { error: EnvironmentAuthorizationError },
 ) {}
 
+const WsHarnessSandboxPreflightRpc = Rpc.make(WS_METHODS.harnessSandboxPreflight, {
+  payload: HarnessSandboxPreflightInput,
+  success: HarnessSandboxPreflightResult,
+  error: Schema.Union([HarnessSandboxRpcError, EnvironmentAuthorizationError]),
+});
+
+const WsMicrosandboxListRpc = Rpc.make(WS_METHODS.microsandboxList, {
+  payload: Schema.Struct({}),
+  success: Schema.Array(MicrosandboxRecord),
+  error: Schema.Union([MicrosandboxRpcError, EnvironmentAuthorizationError]),
+});
+
+const WsMicrosandboxGetRpc = Rpc.make(WS_METHODS.microsandboxGet, {
+  payload: MicrosandboxIdInput,
+  success: MicrosandboxRecord,
+  error: Schema.Union([MicrosandboxRpcError, EnvironmentAuthorizationError]),
+});
+
+const WsMicrosandboxCreateRpc = Rpc.make(WS_METHODS.microsandboxCreate, {
+  payload: MicrosandboxSpec,
+  success: MicrosandboxRecord,
+  error: Schema.Union([MicrosandboxRpcError, EnvironmentAuthorizationError]),
+});
+
+const WsMicrosandboxStartRpc = Rpc.make(WS_METHODS.microsandboxStart, {
+  payload: MicrosandboxIdInput,
+  success: MicrosandboxRecord,
+  error: Schema.Union([MicrosandboxRpcError, EnvironmentAuthorizationError]),
+});
+
+const WsMicrosandboxStopRpc = Rpc.make(WS_METHODS.microsandboxStop, {
+  payload: MicrosandboxStopInput,
+  success: MicrosandboxRecord,
+  error: Schema.Union([MicrosandboxRpcError, EnvironmentAuthorizationError]),
+});
+
+const WsMicrosandboxPauseRpc = Rpc.make(WS_METHODS.microsandboxPause, {
+  payload: MicrosandboxIdInput,
+  success: MicrosandboxRecord,
+  error: Schema.Union([MicrosandboxRpcError, EnvironmentAuthorizationError]),
+});
+
+const WsMicrosandboxResumeRpc = Rpc.make(WS_METHODS.microsandboxResume, {
+  payload: MicrosandboxIdInput,
+  success: MicrosandboxRecord,
+  error: Schema.Union([MicrosandboxRpcError, EnvironmentAuthorizationError]),
+});
+
+const WsMicrosandboxRestartRpc = Rpc.make(WS_METHODS.microsandboxRestart, {
+  payload: MicrosandboxIdInput,
+  success: MicrosandboxRecord,
+  error: Schema.Union([MicrosandboxRpcError, EnvironmentAuthorizationError]),
+});
+
+const WsMicrosandboxDestroyRpc = Rpc.make(WS_METHODS.microsandboxDestroy, {
+  payload: MicrosandboxDestroyInput,
+  success: Schema.Struct({ destroyed: Schema.Boolean }),
+  error: Schema.Union([MicrosandboxRpcError, EnvironmentAuthorizationError]),
+});
+
+const WsMicrosandboxExecRpc = Rpc.make(WS_METHODS.microsandboxExec, {
+  payload: MicrosandboxExecInput,
+  success: MicrosandboxExecResult,
+  error: Schema.Union([MicrosandboxRpcError, EnvironmentAuthorizationError]),
+});
+
+const WsMicrosandboxCheckpointRpc = Rpc.make(WS_METHODS.microsandboxCheckpoint, {
+  payload: MicrosandboxCheckpointInput,
+  success: MicrosandboxSnapshotRecord,
+  error: Schema.Union([MicrosandboxRpcError, EnvironmentAuthorizationError]),
+});
+
+const WsMicrosandboxForkRpc = Rpc.make(WS_METHODS.microsandboxFork, {
+  payload: MicrosandboxForkInput,
+  success: MicrosandboxRecord,
+  error: Schema.Union([MicrosandboxRpcError, EnvironmentAuthorizationError]),
+});
+
+const WsHubStatusRpc = Rpc.make(WS_METHODS.hubStatus, {
+  payload: Schema.Struct({}),
+  success: HubStatusResult,
+  error: Schema.Union([HubRpcError, EnvironmentAuthorizationError]),
+});
+
+const WsHubListEnvironmentsRpc = Rpc.make(WS_METHODS.hubListEnvironments, {
+  payload: Schema.Struct({}),
+  success: Schema.Array(HubEnvironmentRecord),
+  error: Schema.Union([HubRpcError, EnvironmentAuthorizationError]),
+});
+
+const WsHubListThreadsRpc = Rpc.make(WS_METHODS.hubListThreads, {
+  payload: HubListThreadsInput,
+  success: HubListThreadsResult,
+  error: Schema.Union([HubRpcError, EnvironmentAuthorizationError]),
+});
+
+const WsHubGetThreadRpc = Rpc.make(WS_METHODS.hubGetThread, {
+  payload: HubGetThreadInput,
+  success: HubThreadDetail,
+  error: Schema.Union([HubRpcError, EnvironmentAuthorizationError]),
+});
+
+const WsHubSearchRpc = Rpc.make(WS_METHODS.hubSearch, {
+  payload: HubSearchQuery,
+  success: HubSearchResult,
+  error: Schema.Union([HubRpcError, EnvironmentAuthorizationError]),
+});
+
+const WsHubMintTokenRpc = Rpc.make(WS_METHODS.hubMintToken, {
+  payload: HubMintTokenInput,
+  success: HubMintTokenResult,
+  error: Schema.Union([HubRpcError, EnvironmentAuthorizationError]),
+});
+
+const WsHubRevokeTokenRpc = Rpc.make(WS_METHODS.hubRevokeToken, {
+  payload: HubRevokeTokenInput,
+  success: Schema.Struct({ revoked: Schema.Boolean }),
+  error: Schema.Union([HubRpcError, EnvironmentAuthorizationError]),
+});
+
 export const WsRpcGroup = RpcGroup.make(
+  WsHarnessSandboxPreflightRpc,
+  WsMicrosandboxListRpc,
+  WsMicrosandboxGetRpc,
+  WsMicrosandboxCreateRpc,
+  WsMicrosandboxStartRpc,
+  WsMicrosandboxStopRpc,
+  WsMicrosandboxPauseRpc,
+  WsMicrosandboxResumeRpc,
+  WsMicrosandboxRestartRpc,
+  WsMicrosandboxDestroyRpc,
+  WsMicrosandboxExecRpc,
+  WsMicrosandboxCheckpointRpc,
+  WsMicrosandboxForkRpc,
+  WsHubStatusRpc,
+  WsHubListEnvironmentsRpc,
+  WsHubListThreadsRpc,
+  WsHubGetThreadRpc,
+  WsHubSearchRpc,
+  WsHubMintTokenRpc,
+  WsHubRevokeTokenRpc,
   WsIssuesListRpc,
   WsIssuesSummariesRpc,
   WsIssuesDetailRpc,

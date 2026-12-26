@@ -5,15 +5,22 @@ import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, expect, it } from "@effect/vitest";
-import { AgentScope } from "@t3tools/shared/AgentScope";
+import { DEFAULT_HARNESS_SANDBOX_POLICY, ProviderInstanceId } from "@t3tools/contracts";
+import * as HarnessSandbox from "@t3tools/harness-sandbox";
+import { AgentScope, AgentScopeLaunchContext } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import * as ServerConfig from "../config.ts";
-import { makeCodexAppServerSpawnCommand } from "../orchestration-v2/Adapters/CodexAdapter.ts";
+import {
+  codexAppServerReuseKey,
+  makeCodexAppServerSpawnCommand,
+} from "../orchestration-v2/Adapters/CodexAdapter.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ProviderProcesses from "./providerProcesses.ts";
 import { make, ownedAgentSlice } from "./agentScope.ts";
@@ -357,4 +364,356 @@ describe("AgentScope service", () => {
       }),
     ),
   );
+});
+
+describe("AgentScope harness sandboxing", () => {
+  const enabledEnforcePolicy = {
+    ...DEFAULT_HARNESS_SANDBOX_POLICY,
+    enabled: true,
+    backend: "bwrap" as const,
+    enforcement: "enforce" as const,
+  };
+
+  const enabledFallbackPolicy = {
+    ...DEFAULT_HARNESS_SANDBOX_POLICY,
+    enabled: true,
+    backend: "bwrap" as const,
+    enforcement: "warn-and-fallback" as const,
+  };
+
+  const bwrapBackendLayer = (platform: NodeJS.Platform = "linux") =>
+    HarnessSandbox.layerTest({
+      platform,
+      backends: [
+        { id: "ai-jail", available: false, path: null, version: null },
+        { id: "bwrap", available: true, path: "/usr/bin/bwrap", version: "0.9.0" },
+        { id: "sandbox-exec", available: false, path: null, version: null },
+      ],
+    });
+
+  const unavailableBackendLayer = (platform: NodeJS.Platform = "linux") =>
+    HarnessSandbox.layerTest({
+      platform,
+      backends: [
+        { id: "ai-jail", available: false, path: null, version: null },
+        { id: "bwrap", available: false, path: null, version: null },
+        { id: "sandbox-exec", available: false, path: null, version: null },
+      ],
+    });
+
+  const makeNonSystemdLinuxScope = (
+    sandboxLayer: Layer.Layer<HarnessSandbox.HarnessSandboxService>,
+  ) =>
+    Effect.gen(function* () {
+      const bin = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-agent-scope-nosysd-"));
+      const agentPath = NodePath.join(bin, "agent");
+      NodeFS.writeFileSync(agentPath, "", { mode: 0o755 });
+      const scope = yield* make.pipe(
+        Effect.provideService(ProviderProcesses.ProviderProcesses, { hasOtherLiveOwner: false }),
+        Effect.provideService(
+          ProcessRunner.ProcessRunner,
+          ProcessRunner.ProcessRunner.of({
+            run: () =>
+              Effect.succeed({
+                stdout: "",
+                stderr: "",
+                code: ChildProcessSpawner.ExitCode(1),
+                timedOut: false,
+                stdoutTruncated: false,
+                stderrTruncated: false,
+                stdoutInvalidUtf8: false,
+                stderrInvalidUtf8: false,
+              }),
+          }),
+        ),
+        Effect.provideService(HostProcess.Platform, "linux"),
+        Effect.provideService(HostProcess.TotalMemoryBytes, () => 16 * GiB),
+        Effect.provideService(HostProcess.Environment, { PATH: bin }),
+        Effect.provide(sandboxLayer),
+      );
+      return {
+        scope,
+        agentPath,
+        cleanup: Effect.sync(() => NodeFS.rmSync(bin, { recursive: true, force: true })),
+      };
+    }).pipe(
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), { prefix: "t3-agent-scope-nosysd-" }).pipe(
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    );
+
+  it.effect("keeps systemd-run outer and bwrap inner on Linux", () =>
+    withFakeSystemd(({ scope }) =>
+      Effect.gen(function* () {
+        const launch = yield* scope
+          .wrap({
+            command: "agent",
+            args: ["--model", "test"],
+            name: "claude",
+            threadId: "t1",
+          })
+          .pipe(
+            Effect.provideService(AgentScopeLaunchContext, {
+              cwd: "/repo/work",
+              projectRoot: "/repo/work",
+              harnessSandboxPolicy: enabledEnforcePolicy,
+            }),
+            Effect.provide(bwrapBackendLayer("linux")),
+          );
+
+        const systemdRunIndex = launch.args.findIndex((arg) => arg.endsWith("/systemd-run"));
+        const separatorIndex = launch.args.indexOf("--", systemdRunIndex);
+        const bwrapIndex = launch.args.indexOf("/usr/bin/bwrap");
+        expect(systemdRunIndex).toBeGreaterThan(-1);
+        expect(separatorIndex).toBeGreaterThan(systemdRunIndex);
+        expect(bwrapIndex).toBe(separatorIndex + 1);
+        expect(launch.args.slice(-2)).toEqual(["--model", "test"]);
+        expect(launch.unit).toBeDefined();
+      }),
+    ),
+  );
+
+  it.effect("wraps directly with bwrap on non-systemd Linux", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { scope, agentPath, cleanup } = yield* makeNonSystemdLinuxScope(
+          bwrapBackendLayer("linux"),
+        );
+        yield* Effect.addFinalizer(() => cleanup);
+        const launch = yield* scope
+          .wrap({
+            command: "agent",
+            args: ["--hello"],
+            name: "pi",
+            threadId: "t2",
+          })
+          .pipe(
+            Effect.provideService(AgentScopeLaunchContext, {
+              cwd: "/repo/work",
+              projectRoot: "/repo/work",
+              harnessSandboxPolicy: enabledEnforcePolicy,
+            }),
+          );
+
+        expect(launch.unit).toBeUndefined();
+        expect(launch.args).toContain("/usr/bin/bwrap");
+        expect(launch.args).toContain(agentPath);
+        expect(launch.args.at(-1)).toBe("--hello");
+      }),
+    ),
+  );
+
+  it.effect("wraps with sandbox backend on darwin while keeping process tracker intact", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const darwinLayer = Layer.mergeAll(
+          NodeServices.layer,
+          ServerConfig.layerTest(process.cwd(), { prefix: "t3-agent-scope-darwin-" }).pipe(
+            Layer.provideMerge(NodeServices.layer),
+          ),
+          ProcessRunner.layer.pipe(Layer.provide(NodeServices.layer)),
+          HarnessSandbox.layerTest({
+            platform: "darwin",
+            backends: [
+              { id: "ai-jail", available: false, path: null, version: null },
+              { id: "bwrap", available: false, path: null, version: null },
+              {
+                id: "sandbox-exec",
+                available: true,
+                path: "/usr/bin/sandbox-exec",
+                version: null,
+              },
+            ],
+          }),
+        );
+        const scope = yield* make.pipe(
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(HostProcess.Environment, { PATH: "/usr/bin:/bin" }),
+          Effect.provide(darwinLayer),
+        );
+
+        expect(scope.processes).toBeDefined();
+        const unregister = scope.processes!.register(12345, "claude", "t-mac");
+        expect(scope.processes!.roots.has(12345)).toBe(true);
+        unregister();
+        expect(scope.processes!.roots.has(12345)).toBe(false);
+
+        const launch = yield* scope
+          .wrap({
+            command: "/usr/local/bin/claude",
+            args: ["--version"],
+            name: "claude",
+            threadId: "t-mac",
+          })
+          .pipe(
+            Effect.provideService(AgentScopeLaunchContext, {
+              cwd: "/repo/mac",
+              projectRoot: "/repo/mac",
+              harnessSandboxPolicy: {
+                ...DEFAULT_HARNESS_SANDBOX_POLICY,
+                enabled: true,
+                backend: "sandbox-exec",
+                enforcement: "enforce",
+              },
+            }),
+          );
+
+        expect(launch.command).toBe("/usr/bin/sandbox-exec");
+        expect(launch.args).toContain("-f");
+        expect(launch.args.slice(-2)).toEqual(["/usr/local/bin/claude", "--version"]);
+      }),
+    ),
+  );
+
+  it.effect("dies with HarnessSandboxError when backend is unavailable under enforce", () =>
+    withFakeSystemd(({ scope }) =>
+      Effect.gen(function* () {
+        const exit = yield* scope
+          .wrap({
+            command: "agent",
+            args: [],
+            name: "claude",
+            threadId: "t-enforce",
+          })
+          .pipe(
+            Effect.provideService(AgentScopeLaunchContext, {
+              cwd: "/repo/work",
+              projectRoot: "/repo/work",
+              harnessSandboxPolicy: enabledEnforcePolicy,
+            }),
+            Effect.provide(unavailableBackendLayer("linux")),
+            Effect.exit,
+          );
+
+        expect(Exit.isFailure(exit)).toBe(true);
+        if (Exit.isFailure(exit)) {
+          const defects = exit.cause.reasons
+            .filter(Cause.isDieReason)
+            .map((reason) => reason.defect);
+          expect(defects).toHaveLength(1);
+          expect((defects[0] as { readonly _tag?: string })._tag).toBe("BackendUnavailable");
+        }
+      }),
+    ),
+  );
+
+  it.effect("dies with PreflightBlocked when ai-jail preflight fails under enforce", () =>
+    withFakeSystemd(({ scope }) =>
+      Effect.gen(function* () {
+        const exit = yield* scope
+          .wrap({
+            command: "agent",
+            args: [],
+            name: "codex",
+            threadId: "t-blocked",
+          })
+          .pipe(
+            Effect.provideService(AgentScopeLaunchContext, {
+              cwd: "/repo/work",
+              projectRoot: "/repo/work",
+              harnessSandboxPolicy: {
+                ...DEFAULT_HARNESS_SANDBOX_POLICY,
+                enabled: true,
+                backend: "ai-jail",
+                enforcement: "enforce",
+              },
+            }),
+            Effect.provide(
+              HarnessSandbox.layerTest({
+                platform: "linux",
+                backends: [
+                  { id: "ai-jail", available: true, path: "/usr/bin/ai-jail", version: "1.0.0" },
+                  { id: "bwrap", available: false, path: null, version: null },
+                  { id: "sandbox-exec", available: false, path: null, version: null },
+                ],
+                preflightAiJail: () =>
+                  Effect.succeed({
+                    ready: false,
+                    exitCode: 10,
+                    exitKind: "error",
+                    status: null,
+                    blockers: [{ code: "missing_userns", message: "User namespaces disabled." }],
+                    warnings: [],
+                  }),
+              }),
+            ),
+            Effect.exit,
+          );
+
+        expect(Exit.isFailure(exit)).toBe(true);
+        if (Exit.isFailure(exit)) {
+          const defects = exit.cause.reasons
+            .filter(Cause.isDieReason)
+            .map((reason) => reason.defect);
+          expect(defects).toHaveLength(1);
+          expect((defects[0] as { readonly _tag?: string })._tag).toBe("PreflightBlocked");
+        }
+      }),
+    ),
+  );
+
+  it.effect("falls back to unwrapped command under warn-and-fallback enforcement", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { scope, agentPath, cleanup } = yield* makeNonSystemdLinuxScope(
+          unavailableBackendLayer("linux"),
+        );
+        yield* Effect.addFinalizer(() => cleanup);
+        const launch = yield* scope
+          .wrap({
+            command: "agent",
+            args: ["--ok"],
+            name: "pi",
+            threadId: "t-fallback",
+          })
+          .pipe(
+            Effect.provideService(AgentScopeLaunchContext, {
+              cwd: "/repo/work",
+              projectRoot: "/repo/work",
+              harnessSandboxPolicy: enabledFallbackPolicy,
+            }),
+          );
+
+        expect(launch.args).not.toContain("/usr/bin/bwrap");
+        expect(launch.args).toContain(agentPath);
+        expect(launch.args.at(-1)).toBe("--ok");
+      }),
+    ),
+  );
+
+  it("isolates Codex app-server reuse keys across differing sandbox policies and projects", () => {
+    const instanceId = ProviderInstanceId.make("codex-default");
+    const unsandboxedA = codexAppServerReuseKey({
+      instanceId,
+      harnessSandboxPolicy: DEFAULT_HARNESS_SANDBOX_POLICY,
+      projectRoot: "/repo/a",
+    });
+    const unsandboxedB = codexAppServerReuseKey({
+      instanceId,
+      harnessSandboxPolicy: DEFAULT_HARNESS_SANDBOX_POLICY,
+      projectRoot: "/repo/b",
+    });
+    const sandboxedA = codexAppServerReuseKey({
+      instanceId,
+      harnessSandboxPolicy: enabledEnforcePolicy,
+      projectRoot: "/repo/a",
+    });
+    const sandboxedB = codexAppServerReuseKey({
+      instanceId,
+      harnessSandboxPolicy: enabledEnforcePolicy,
+      projectRoot: "/repo/b",
+    });
+    const sandboxedARestrictedNet = codexAppServerReuseKey({
+      instanceId,
+      harnessSandboxPolicy: { ...enabledEnforcePolicy, network: "none" },
+      projectRoot: "/repo/a",
+    });
+
+    expect(unsandboxedA).toBe(unsandboxedB);
+    expect(sandboxedA).not.toBe(unsandboxedA);
+    expect(sandboxedA).not.toBe(sandboxedB);
+    expect(sandboxedA).not.toBe(sandboxedARestrictedNet);
+  });
 });

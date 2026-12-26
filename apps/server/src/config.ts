@@ -8,7 +8,7 @@ import * as Path from "effect/Path";
 import type * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 
-import type { OtlpEndpointSource } from "@t3tools/contracts";
+import type { OtlpEndpointSource, T3ServerRole } from "@t3tools/contracts";
 import { sweepStalePendingAttachments } from "./attachmentStore.ts";
 import { markNoCopyOnWrite } from "./noCopyOnWrite.ts";
 import {
@@ -112,6 +112,12 @@ export class ServerConfig extends Context.Service<
     readonly logWebSocketEvents: boolean;
     readonly tailscaleServeEnabled: boolean;
     readonly tailscaleServePort: number;
+    readonly role?: T3ServerRole | undefined;
+    readonly hubUrl?: string | undefined;
+    readonly hubToken?: string | undefined;
+    readonly enableEmbeddedHub?: boolean | undefined;
+    readonly sandboxId?: string | undefined;
+    readonly sandboxName?: string | undefined;
   }
 >()("t3/config/ServerConfig") {
   static readonly layerTest = (
@@ -276,6 +282,12 @@ const makeTest = Effect.fn("ServerConfig.makeTest")(function* (
     devAllowedOrigins: [],
     noBrowser: false,
     startupPresentation: "browser",
+    role: "standalone",
+    hubUrl: undefined,
+    hubToken: undefined,
+    enableEmbeddedHub: false,
+    sandboxId: undefined,
+    sandboxName: undefined,
   });
 });
 

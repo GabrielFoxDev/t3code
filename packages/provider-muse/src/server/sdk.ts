@@ -10,6 +10,11 @@ import {
   type SpawnedMspConnection,
 } from "@muse-code/sdk";
 import type { RuntimeMode } from "@t3tools/contracts";
+import {
+  AgentScope,
+  AgentScopeLaunchContext,
+  AgentScopeThreadId,
+} from "@t3tools/shared/AgentScope";
 import { envTrampoline, supportsEnvChdir } from "@t3tools/shared/envTrampoline";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
@@ -52,6 +57,8 @@ export interface MuseSdkHostOptions {
   readonly binaryPath: string;
   readonly launchArgs?: ReadonlyArray<string>;
   readonly launch?: MuseLaunch;
+  /** Set when the caller already wrapped command/args via AgentScope.wrap. */
+  readonly wrapped?: boolean;
   readonly cwd?: string;
   readonly environment?: NodeJS.ProcessEnv;
   readonly runtimeMode?: RuntimeMode;
@@ -222,17 +229,69 @@ export const createMuseSdkHostEffect = Effect.fn("createMuseSdkHostEffect")(func
   createHost: typeof createMuseSdkHost = createMuseSdkHost,
 ) {
   const native = options.launch ?? (yield* museLaunch(options.binaryPath, options.environment));
+  const launchContext = yield* AgentScopeLaunchContext;
+  const shouldWrap = !options.wrapped && launchContext?.harnessSandboxPolicy?.enabled === true;
+  const agentScope = shouldWrap ? yield* AgentScope : undefined;
+  const scopedLaunch =
+    shouldWrap && agentScope !== undefined
+      ? yield* agentScope.wrap({
+          command: native.command,
+          args: [...native.args, ...(options.launchArgs ?? [])],
+          name: "muse",
+          threadId: yield* AgentScopeThreadId,
+          env: options.environment,
+          ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
+        })
+      : undefined;
+  const effectiveLaunch =
+    scopedLaunch === undefined
+      ? native
+      : { command: scopedLaunch.command, args: scopedLaunch.args };
+  const effectiveOptions = scopedLaunch === undefined ? options : { ...options, launchArgs: [] };
+  const scopeUnit = scopedLaunch?.unit;
+  const runFork =
+    scopeUnit !== undefined && agentScope !== undefined
+      ? Effect.runForkWith(yield* Effect.context<never>())
+      : undefined;
+  let stoppedScope = false;
+  const stopScope = () => {
+    if (
+      stoppedScope ||
+      scopeUnit === undefined ||
+      agentScope === undefined ||
+      runFork === undefined
+    ) {
+      return;
+    }
+    stoppedScope = true;
+    runFork(agentScope.stop(scopeUnit));
+  };
+
   // The Muse SDK hands libuv the cwd and the PATH search, which freeze the server while a
   // mount under either hangs; `env` does both in the child.
   const throughEnv =
     (yield* HostProcess.Platform) === "linux" && (yield* Effect.promise(supportsEnvChdir))
-      ? envTrampoline(native.command, native.args, options.cwd)
+      ? envTrampoline(effectiveLaunch.command, effectiveLaunch.args, effectiveOptions.cwd)
       : undefined;
-  const { cwd: _enteredByEnv, ...withoutCwd } = options;
-  const hostOptions =
+  const { cwd: _enteredByEnv, ...withoutCwd } = effectiveOptions;
+  const baseHostOptions =
     throughEnv === undefined
-      ? { ...options, launch: native }
+      ? { ...effectiveOptions, launch: effectiveLaunch }
       : { ...withoutCwd, launch: throughEnv };
+  const hostOptions =
+    scopeUnit === undefined || agentScope === undefined || runFork === undefined
+      ? baseHostOptions
+      : {
+          ...baseHostOptions,
+          onProcessSpawn: (pid: number) => {
+            runFork(agentScope.hold(scopeUnit, pid));
+            baseHostOptions.onProcessSpawn?.(pid);
+          },
+          onProcessExit: (exit: ProcessExit) => {
+            stopScope();
+            baseHostOptions.onProcessExit?.(exit);
+          },
+        };
   let startup: Promise<MuseSdkHost> | undefined;
   return yield* Effect.tryPromise({
     try: (signal) => {
@@ -241,12 +300,31 @@ export const createMuseSdkHostEffect = Effect.fn("createMuseSdkHostEffect")(func
     },
     catch: (cause) => new MuseSdkError({ operation: "start", cause }),
   }).pipe(
+    Effect.map((host) =>
+      scopeUnit === undefined
+        ? host
+        : {
+            ...host,
+            close: async () => {
+              try {
+                await host.close();
+              } finally {
+                stopScope();
+              }
+            },
+          },
+    ),
+    Effect.onError(() => Effect.sync(stopScope)),
     Effect.onInterrupt(() =>
       Effect.promise(async () => {
-        await startup?.then(
-          (host) => host.close(),
-          () => {},
-        );
+        try {
+          await startup?.then(
+            (host) => host.close(),
+            () => {},
+          );
+        } finally {
+          stopScope();
+        }
       }),
     ),
   );

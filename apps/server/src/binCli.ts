@@ -23,10 +23,12 @@ import type { mcpCommand } from "./cli/connect.ts";
 import type { doctorCommand } from "./cli/doctor.ts";
 import type { environmentCommand } from "./cli/environment.ts";
 import type { feedbackCommand } from "./cli/feedback.ts";
+import type { hubCommand } from "./cli/hub.ts";
 import type { installCommand } from "./cli/install.ts";
 import type { pairCommand } from "./cli/pair.ts";
 import type { policyCommand } from "./cli/policy.ts";
 import type { projectCommand } from "./cli/project.ts";
+import type { sandboxCommand } from "./cli/sandbox.ts";
 import type { serveCommand, startCommand } from "./cli/serverCommand.ts";
 import { sharedServerCommandFlags } from "./cli/serverFlags.ts";
 import type { serviceCommand } from "./cli/service.ts";
@@ -131,6 +133,8 @@ type LoadedCliSubcommand =
   | typeof browserCommand
   | typeof projectCommand
   | typeof threadCommand
+  | typeof hubCommand
+  | typeof sandboxCommand
   | typeof feedbackCommand
   | typeof usageCommand
   | typeof workflowCommand
@@ -233,6 +237,16 @@ function makeSubcommandEntries(
       name: "thread",
       description: "Start, message, and read threads on the running server.",
       load: () => import("./cli/thread.ts").then((m) => m.threadCommand),
+    },
+    {
+      name: "hub",
+      description: "Run or query the centralized session and thread hub across sandboxes.",
+      load: () => import("./cli/hub.ts").then((m) => m.hubCommand),
+    },
+    {
+      name: "sandbox",
+      description: "Manage persistent microsandboxes (microVMs).",
+      load: () => import("./cli/sandbox.ts").then((m) => m.sandboxCommand),
     },
     {
       name: "usage",

@@ -7,7 +7,7 @@ import {
 } from "@t3tools/shared/observability";
 import * as OtelEnvironment from "@t3tools/shared/otelEnvironment";
 import { parsePersistedServerObservabilitySettings } from "@t3tools/shared/serverSettings";
-import { DesktopBackendBootstrap } from "@t3tools/contracts";
+import { DesktopBackendBootstrap, T3ServerRole } from "@t3tools/contracts";
 import * as Config from "effect/Config";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -138,6 +138,28 @@ const EnvServerConfig = Config.all({
     Config.map(Option.getOrUndefined),
   ),
   lan: Config.Boolean("T3CODE_LAN").pipe(Config.option, Config.map(Option.getOrUndefined)),
+  role: Config.schema(T3ServerRole, "T3CODE_ROLE").pipe(
+    Config.option,
+    Config.map(Option.getOrUndefined),
+  ),
+  hubUrl: Config.String("T3CODE_HUB_URL").pipe(Config.option, Config.map(Option.getOrUndefined)),
+  hubToken: Config.Redacted("T3CODE_HUB_TOKEN").pipe(
+    Config.map((value) => Redacted.value(value)),
+    Config.option,
+    Config.map(Option.getOrUndefined),
+  ),
+  enableEmbeddedHub: Config.Boolean("T3CODE_EMBEDDED_HUB").pipe(
+    Config.option,
+    Config.map(Option.getOrUndefined),
+  ),
+  sandboxId: Config.String("T3CODE_SANDBOX_ID").pipe(
+    Config.option,
+    Config.map(Option.getOrUndefined),
+  ),
+  sandboxName: Config.String("T3CODE_SANDBOX_NAME").pipe(
+    Config.option,
+    Config.map(Option.getOrUndefined),
+  ),
 });
 
 const DevAuthTokenConfig = Config.Redacted("T3CODE_DEV_AUTH_TOKEN").pipe(
@@ -174,6 +196,12 @@ export interface CliServerFlags {
   readonly tailscaleServeEnabled: Option.Option<boolean>;
   readonly tailscaleServePort: Option.Option<number>;
   readonly lan: Option.Option<boolean>;
+  readonly role?: Option.Option<T3ServerRole>;
+  readonly hubUrl?: Option.Option<string>;
+  readonly hubToken?: Option.Option<string>;
+  readonly enableEmbeddedHub?: Option.Option<boolean>;
+  readonly sandboxId?: Option.Option<string>;
+  readonly sandboxName?: Option.Option<string>;
 }
 
 export interface CliAuthLocationFlags {
@@ -248,6 +276,12 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
     tailscaleServeEnabled: flags.tailscaleServeEnabled ?? Option.none(),
     tailscaleServePort: flags.tailscaleServePort ?? Option.none(),
     lan: flags.lan ?? Option.none(),
+    role: flags.role ?? Option.none(),
+    hubUrl: flags.hubUrl ?? Option.none(),
+    hubToken: flags.hubToken ?? Option.none(),
+    enableEmbeddedHub: flags.enableEmbeddedHub ?? Option.none(),
+    sandboxId: flags.sandboxId ?? Option.none(),
+    sandboxName: flags.sandboxName ?? Option.none(),
   } satisfies CliServerFlags;
   const bootstrapFd = Option.getOrUndefined(normalizedFlags.bootstrapFd) ?? env.bootstrapFd;
   const bootstrapEnvelope =
@@ -456,6 +490,30 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
     },
   );
 
+  const resolveOptionalNonEmptyString = (
+    flag: Option.Option<string>,
+    envValue: string | undefined,
+  ) =>
+    Option.getOrUndefined(
+      resolveOptionPrecedence(flag, Option.fromUndefinedOr(envValue)).pipe(
+        Option.map((value) => value.trim()),
+        Option.filter((value) => value.length > 0),
+      ),
+    );
+  const role = Option.getOrUndefined(
+    resolveOptionPrecedence(normalizedFlags.role, Option.fromUndefinedOr(env.role)),
+  );
+  const hubUrl = resolveOptionalNonEmptyString(normalizedFlags.hubUrl, env.hubUrl);
+  const hubToken = resolveOptionalNonEmptyString(normalizedFlags.hubToken, env.hubToken);
+  const enableEmbeddedHub = Option.getOrUndefined(
+    resolveOptionPrecedence(
+      normalizedFlags.enableEmbeddedHub,
+      Option.fromUndefinedOr(env.enableEmbeddedHub),
+    ),
+  );
+  const sandboxId = resolveOptionalNonEmptyString(normalizedFlags.sandboxId, env.sandboxId);
+  const sandboxName = resolveOptionalNonEmptyString(normalizedFlags.sandboxName, env.sandboxName);
+
   const config: ServerConfig.ServerConfig["Service"] = {
     logLevel,
     traceMinLevel: env.traceMinLevel,
@@ -504,6 +562,12 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
     logWebSocketEvents,
     tailscaleServeEnabled,
     tailscaleServePort,
+    ...(role === undefined ? {} : { role }),
+    ...(hubUrl === undefined ? {} : { hubUrl }),
+    ...(hubToken === undefined ? {} : { hubToken }),
+    ...(enableEmbeddedHub === undefined ? {} : { enableEmbeddedHub }),
+    ...(sandboxId === undefined ? {} : { sandboxId }),
+    ...(sandboxName === undefined ? {} : { sandboxName }),
   };
 
   return config;

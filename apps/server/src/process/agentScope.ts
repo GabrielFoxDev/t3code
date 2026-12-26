@@ -1,21 +1,31 @@
 // oxlint-disable effecttsgo/node-builtin-import -- unit names and RAM size come from the host.
 import * as NodeCrypto from "node:crypto";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 
+import type { HarnessSandboxPolicy, ProjectId } from "@t3tools/contracts";
+import * as HarnessSandbox from "@t3tools/harness-sandbox";
 import {
   type AgentControlGroups,
   type AgentProcess,
   AgentScope,
+  type AgentScopeCommand,
   agentScopeCommand,
+  AgentScopeLaunchContext,
   type AgentScopeShape,
   type AgentSystemdScope,
 } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveCommandPath } from "@t3tools/shared/shell";
 import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 
 import * as ServerConfig from "../config.ts";
@@ -105,13 +115,158 @@ const MAX_TRACKED_THREADS = 500;
 const unitName = (name: string, suffix: string) =>
   `t3code-${name}-${NodeCrypto.randomUUID().slice(0, 8)}.${suffix}`;
 
+interface HarnessSandboxWrapInput {
+  readonly command: string;
+  readonly args: ReadonlyArray<string>;
+  readonly name: string;
+  readonly env?: NodeJS.ProcessEnv | undefined;
+  readonly cwd?: string | null | undefined;
+  readonly projectId?: ProjectId | null | undefined;
+  readonly projectRoot?: string | null | undefined;
+  readonly attachmentsDir?: string | null | undefined;
+  readonly mcpPort?: number | null | undefined;
+  readonly extraWritableRoots?: ReadonlyArray<string> | undefined;
+  readonly isWorktree?: boolean | undefined;
+  readonly harnessSandboxPolicy?: HarnessSandboxPolicy | undefined;
+}
+
+type WrapWithHarnessSandbox = (input: HarnessSandboxWrapInput) => Effect.Effect<AgentScopeCommand>;
+
+function makeHarnessSandboxWrapper(options: {
+  readonly platform: NodeJS.Platform;
+  readonly hostEnvironment: NodeJS.ProcessEnv;
+  readonly stateDir: string;
+  readonly injectedSandbox: Option.Option<HarnessSandbox.HarnessSandboxServiceShape>;
+  readonly spawner: Option.Option<ChildProcessSpawner.ChildProcessSpawner["Service"]>;
+  readonly layerScope: Scope.Scope;
+}): Effect.Effect<WrapWithHarnessSandbox> {
+  return Effect.map(
+    Effect.cached(
+      Effect.gen(function* () {
+        if (Option.isSome(options.injectedSandbox)) {
+          return options.injectedSandbox;
+        }
+        if (Option.isNone(options.spawner)) {
+          return Option.none<HarnessSandbox.HarnessSandboxServiceShape>();
+        }
+        const context = yield* Layer.build(
+          HarnessSandbox.layer({
+            stateDir: options.stateDir,
+            env: options.hostEnvironment,
+            platform: options.platform,
+          }),
+        ).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, options.spawner.value),
+          Effect.provideService(HostProcess.Environment, options.hostEnvironment),
+          Effect.provideService(HostProcess.Platform, options.platform),
+          Effect.provideService(Scope.Scope, options.layerScope),
+        );
+        return Option.some(Context.get(context, HarnessSandbox.HarnessSandboxService));
+      }),
+    ),
+    (getFallbackSandbox): WrapWithHarnessSandbox =>
+      Effect.fn("agentScope.wrapWithHarnessSandbox")(function* (input: HarnessSandboxWrapInput) {
+        const launchContext = yield* AgentScopeLaunchContext;
+        const policy = input.harnessSandboxPolicy ?? launchContext?.harnessSandboxPolicy;
+        if (policy?.enabled !== true) {
+          return { command: input.command, args: input.args };
+        }
+        const cwd = input.cwd ?? launchContext?.cwd ?? null;
+        const projectRoot = input.projectRoot ?? launchContext?.projectRoot ?? null;
+        const attachmentsDir = input.attachmentsDir ?? launchContext?.attachmentsDir ?? null;
+        const mcpPort = input.mcpPort ?? launchContext?.mcpPort ?? null;
+        const extraWritableRoots = input.extraWritableRoots ?? launchContext?.extraWritableRoots;
+        const harnessName = input.name || launchContext?.harnessName || "generic";
+        const effectiveEnv = input.env ?? options.hostEnvironment;
+
+        const handleSandboxFailure = Effect.fn("agentScope.handleSandboxFailure")(function* (
+          error: HarnessSandbox.HarnessSandboxError,
+        ) {
+          if (policy.enforcement === "enforce") {
+            yield* Effect.logError(
+              "Harness sandbox failed closed; refusing to launch unsandboxed.",
+              {
+                harness: harnessName,
+                errorTag: error._tag,
+                detail: error.message,
+                projectRoot,
+                cwd,
+              },
+            );
+            return yield* Effect.die(error);
+          }
+          yield* Effect.logWarning(
+            "Harness sandbox failed; falling back to unsandboxed launch due to warn-and-fallback enforcement.",
+            {
+              harness: harnessName,
+              errorTag: error._tag,
+              detail: error.message,
+              projectRoot,
+              cwd,
+            },
+          );
+          return { command: input.command, args: input.args };
+        });
+
+        const callTimeSandbox = yield* Effect.serviceOption(HarnessSandbox.HarnessSandboxService);
+        const sandbox = Option.isSome(callTimeSandbox)
+          ? callTimeSandbox
+          : yield* getFallbackSandbox;
+        if (Option.isNone(sandbox)) {
+          return yield* handleSandboxFailure(
+            new HarnessSandbox.BackendUnavailable({
+              backend: policy.backend,
+              detail: "HarnessSandboxService is unavailable in AgentScope.",
+            }),
+          );
+        }
+
+        const wrapped = yield* sandbox.value
+          .wrapLaunch({
+            harnessName,
+            policy,
+            command: input.command,
+            args: input.args,
+            projectRoot,
+            cwd,
+            attachmentsDir,
+            mcpPort,
+            extraWritableRoots,
+            env: effectiveEnv,
+          })
+          .pipe(Effect.result);
+        if (wrapped._tag === "Failure") {
+          return yield* handleSandboxFailure(wrapped.failure);
+        }
+        if (wrapped.success.warnings.length > 0) {
+          yield* Effect.logWarning("Harness sandbox warnings during launch wrap.", {
+            harness: harnessName,
+            backend: wrapped.success.backend,
+            policyDigest: wrapped.success.policyDigest,
+            warnings: wrapped.success.warnings,
+          });
+        }
+        return {
+          command: wrapped.success.command,
+          args: wrapped.success.args,
+        };
+      }),
+  );
+}
+
 // A job is created only once the agent runs, so a unit that is never held costs nothing.
-function makeWindows(): AgentScopeShape {
+function makeWindows(wrapWithHarnessSandbox: WrapWithHarnessSandbox): AgentScopeShape {
   const jobs = new Map<string, WindowsKillJob>();
   return {
     ...AgentScope.defaultValue(),
-    wrap: ({ command, args, name }) =>
-      Effect.sync(() => ({ command, args, unit: unitName(name, "job") })),
+    wrap: (input) =>
+      wrapWithHarnessSandbox(input).pipe(
+        Effect.map(({ command, args }) => ({
+          command,
+          args,
+          unit: unitName(input.name, "job"),
+        })),
+      ),
     hold: (unit, pid) =>
       Effect.sync(() => {
         if (jobs.has(unit)) return;
@@ -130,12 +285,32 @@ function makeWindows(): AgentScopeShape {
 
 export const make = Effect.gen(function* () {
   const platform = yield* HostProcess.Platform;
-  if (platform === "win32") return makeWindows();
+  const hostEnvironment = yield* HostProcess.Environment;
+  const layerScope = yield* Effect.scope;
+  const injectedSandbox = yield* Effect.serviceOption(HarnessSandbox.HarnessSandboxService);
+  const spawnerOption = yield* Effect.serviceOption(ChildProcessSpawner.ChildProcessSpawner);
+  const serverConfigOption = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  const fallbackStateDir = Option.match(serverConfigOption, {
+    onNone: () => NodePath.join(NodeOS.tmpdir(), "t3code-harness-sandbox"),
+    onSome: (config) => config.stateDir,
+  });
+
+  const wrapWithHarnessSandbox = yield* makeHarnessSandboxWrapper({
+    platform,
+    hostEnvironment,
+    stateDir: fallbackStateDir,
+    injectedSandbox,
+    spawner: spawnerOption,
+    layerScope,
+  });
+
+  if (platform === "win32") return makeWindows(wrapWithHarnessSandbox);
   if (platform === "darwin") {
     const clock = yield* Clock.Clock;
     const roots = new Map<number, AgentProcess>();
     return {
       ...AgentScope.defaultValue(),
+      wrap: wrapWithHarnessSandbox,
       processes: {
         roots,
         register(pid, agent, threadId) {
@@ -148,17 +323,20 @@ export const make = Effect.gen(function* () {
       },
     } satisfies AgentScopeShape;
   }
-  if (platform !== "linux") return AgentScope.defaultValue();
+  if (platform !== "linux") {
+    return {
+      ...AgentScope.defaultValue(),
+      wrap: wrapWithHarnessSandbox,
+    } satisfies AgentScopeShape;
+  }
 
   const runner = yield* ProcessRunner.ProcessRunner;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const hostEnvironment = yield* HostProcess.Environment;
   const { stateDir } = yield* ServerConfig.ServerConfig;
   const { hasOtherLiveOwner } = yield* ProviderProcesses.ProviderProcesses;
   const totalMemoryBytes = yield* HostProcess.TotalMemoryBytes;
   const ownedSlice = ownedAgentSlice(stateDir);
-  const layerScope = yield* Effect.scope;
 
   const resolve = (command: string, env: NodeJS.ProcessEnv) =>
     resolveCommandPath(command, { env }).pipe(
@@ -533,19 +711,25 @@ export const make = Effect.gen(function* () {
   });
 
   return {
-    wrap: Effect.fn("AgentScope.wrap")(function* ({
-      command,
-      args,
-      name,
-      threadId,
-      env,
-      survivesRestart,
-      shared,
-    }) {
-      const resolved = yield* resolve(command, env ?? hostEnvironment);
-      if (resolved === null) return { command, args };
+    wrap: Effect.fn("AgentScope.wrap")(function* (input) {
+      const { command, args, name, threadId, env, survivesRestart, shared } = input;
+      const effectiveEnv = env ?? hostEnvironment;
+      const resolved = yield* resolve(command, effectiveEnv);
+      const launchContext = yield* AgentScopeLaunchContext;
+      const effectivePolicy = input.harnessSandboxPolicy ?? launchContext?.harnessSandboxPolicy;
+      if (resolved === null && effectivePolicy?.enabled !== true) {
+        return { command, args };
+      }
+      const sandboxed = yield* wrapWithHarnessSandbox({
+        ...input,
+        command: resolved ?? command,
+        args,
+        env: effectiveEnv,
+      });
       const scope = yield* systemd;
-      if (scope === undefined) return agentScopeCommand({ command: resolved, args, shell });
+      if (scope === undefined) {
+        return agentScopeCommand({ command: sandboxed.command, args: sandboxed.args, shell });
+      }
       yield* scope.applyMemoryLimits;
       const unit = unitName(name, "scope");
       // A continuing shared scope cannot attribute a tool's OOM to one thread.
@@ -570,7 +754,12 @@ export const make = Effect.gen(function* () {
         ],
       };
       return {
-        ...agentScopeCommand({ command: anchor(resolved), args, scope: systemdScope, shell }),
+        ...agentScopeCommand({
+          command: anchor(sandboxed.command),
+          args: sandboxed.args,
+          scope: systemdScope,
+          shell,
+        }),
         unit,
       };
     }),

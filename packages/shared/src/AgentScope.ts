@@ -1,3 +1,4 @@
+import type { HarnessSandboxPolicy, ProjectId } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Scope from "effect/Scope";
@@ -6,6 +7,18 @@ export interface AgentProcess {
   readonly agent: string;
   readonly threadId?: string | undefined;
   readonly registeredAt: number;
+}
+
+export interface AgentScopeLaunchContext {
+  readonly projectId?: ProjectId | null | undefined;
+  readonly projectRoot?: string | null | undefined;
+  readonly cwd?: string | null | undefined;
+  readonly attachmentsDir?: string | null | undefined;
+  readonly mcpPort?: number | null | undefined;
+  readonly extraWritableRoots?: ReadonlyArray<string> | undefined;
+  readonly isWorktree?: boolean | undefined;
+  readonly harnessName?: string | undefined;
+  readonly harnessSandboxPolicy?: HarnessSandboxPolicy | undefined;
 }
 
 export interface AgentScopeShape {
@@ -27,6 +40,14 @@ export interface AgentScopeShape {
      * Falls back to ordinary scope behavior on older systemd.
      */
     readonly shared?: boolean | undefined;
+    readonly cwd?: string | null | undefined;
+    readonly projectId?: ProjectId | null | undefined;
+    readonly projectRoot?: string | null | undefined;
+    readonly attachmentsDir?: string | null | undefined;
+    readonly mcpPort?: number | null | undefined;
+    readonly extraWritableRoots?: ReadonlyArray<string> | undefined;
+    readonly isWorktree?: boolean | undefined;
+    readonly harnessSandboxPolicy?: HarnessSandboxPolicy | undefined;
   }) => Effect.Effect<AgentScopeCommand>;
   readonly oomKilled: (threadId: string) => Effect.Effect<boolean>;
   /**
@@ -113,6 +134,38 @@ export const AgentScopeThreadId = Context.Reference<string | undefined>(
   "@t3tools/shared/AgentScope/ThreadId",
   { defaultValue: () => undefined },
 );
+
+export const AgentScopeLaunchContext = Context.Reference<AgentScopeLaunchContext | undefined>(
+  "@t3tools/shared/AgentScope/LaunchContext",
+  { defaultValue: () => undefined },
+);
+
+function stableSerialize(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(stableSerialize).join(",")}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, entry]) => entry !== undefined)
+    .sort(([left], [right]) => left.localeCompare(right));
+  return `{${entries.map(([key, entry]) => `${JSON.stringify(key)}:${stableSerialize(entry)}`).join(",")}}`;
+}
+
+/** Deterministic fingerprint of an effective OS harness sandbox policy for process reuse keying. */
+export function harnessSandboxPolicyDigest(
+  policy: HarnessSandboxPolicy | undefined,
+  projectRoot?: string | null,
+): string {
+  if (policy === undefined || !policy.enabled) return "disabled";
+  const payload = stableSerialize({ projectRoot: projectRoot ?? null, policy });
+  // FNV-1a 64-bit pair (pure JS, runtime-neutral for browser/node/shared packages).
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < payload.length; i += 1) {
+    const code = payload.charCodeAt(i);
+    h1 = Math.imul(h1 ^ code, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ ((code << 7) | (code >>> 1)), 0x85ebca6b) >>> 0;
+  }
+  return `sbx-${h1.toString(16).padStart(8, "0")}${h2.toString(16).padStart(8, "0")}`;
+}
 
 // Above the user manager's default (200) so agents die before the session, but close
 // to it: jobs agents detach with `systemd-run --user` get that default, so a detached

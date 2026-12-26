@@ -69,7 +69,12 @@ import {
 } from "@t3tools/contracts";
 import { imageMimeTypeFromBytes } from "@t3tools/shared/image";
 import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
-import { trackAgentProcess, AgentScope } from "@t3tools/shared/AgentScope";
+import type { HarnessSandboxPolicy } from "@t3tools/contracts";
+import {
+  harnessSandboxPolicyDigest,
+  trackAgentProcess,
+  AgentScope,
+} from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   COMPUTER_USE_TOOL_SOURCE,
@@ -2037,6 +2042,16 @@ const decodeCodexChildThread = Schema.decodeUnknownEffect(
 // Without a deadline the spawner waits indefinitely for a process that ignores SIGTERM.
 const CODEX_APP_SERVER_FORCE_KILL_AFTER = "2 seconds";
 
+/** Reuse key for shared Codex app-server processes, isolating differing OS sandbox policies. */
+export function codexAppServerReuseKey(input: {
+  readonly instanceId: ProviderInstanceId;
+  readonly harnessSandboxPolicy?: HarnessSandboxPolicy | undefined;
+  readonly projectRoot?: string | null | undefined;
+}): string {
+  const digest = harnessSandboxPolicyDigest(input.harnessSandboxPolicy, input.projectRoot);
+  return `${input.instanceId}::${digest}`;
+}
+
 export const makeCodexAppServerSpawnCommand = Effect.fn(
   "CodexAdapter.makeCodexAppServerSpawnCommand",
 )(function* (input: {
@@ -2054,6 +2069,7 @@ export const makeCodexAppServerSpawnCommand = Effect.fn(
     threadId: input.threadId,
     env: input.env,
     shared: true,
+    ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
   });
   const spawnCommand = yield* resolveSpawnCommand(launch.command, launch.args, {
     ...(input.env === undefined ? {} : { env: input.env }),

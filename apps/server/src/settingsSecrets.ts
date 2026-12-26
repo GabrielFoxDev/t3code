@@ -1,9 +1,11 @@
 import {
   AntigravitySettings,
+  CentralHubConfig,
   ClaudeSettings,
   CloudSpeechCredentials,
   CodexSettings,
   EasDeviceHostConfig,
+  MicrosandboxContextConfig,
   type ProviderInstanceConfig,
   type ProviderInstanceId,
   type ServerSettings,
@@ -43,6 +45,8 @@ const providerSecretFields = new Map([
 const usageLimitSecretFields = secretSettingsFields(UsageLimitSourceConfig);
 const textGeneratorSecretFields = secretSettingsFields(TextGeneratorConfig);
 const voiceSecretFields = secretSettingsFields(CloudSpeechCredentials);
+const centralHubSecretFields = secretSettingsFields(CentralHubConfig);
+const microsandboxContextSecretFields = secretSettingsFields(MicrosandboxContextConfig);
 const easDeviceHostSecretFields = secretSettingsFields(EasDeviceHostConfig);
 const simlockDeviceHostSecretFields = secretSettingsFields(SimlockDeviceHostConfig);
 const encode = (value: string) => Buffer.from(value, "utf8").toString("base64url");
@@ -248,6 +252,19 @@ function mapSecretFieldGroups(
       voiceSecretFields,
       (provider) => `voice-cloud-${provider}`,
     ) as ServerSettings["cloudSpeechCredentials"],
+    centralHub: mapFields(
+      settings.centralHub,
+      centralHubSecretFields,
+      (field) => `central-hub-${encode(field)}`,
+    ) as ServerSettings["centralHub"],
+    microsandbox: {
+      ...settings.microsandbox,
+      context: mapFields(
+        settings.microsandbox.context,
+        microsandboxContextSecretFields,
+        (field) => `microsandbox-context-${encode(field)}`,
+      ) as ServerSettings["microsandbox"]["context"],
+    },
     providerInstances,
     sourceControlHosts,
     usageLimitSources,

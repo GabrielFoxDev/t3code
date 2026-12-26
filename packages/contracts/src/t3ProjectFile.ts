@@ -2,6 +2,7 @@ import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 
 import { ThreadEnvMode, WorktreeSubmodules } from "./environment.ts";
+import { T3ProjectFileHarnessSandbox } from "./harnessSandbox.ts";
 import { ProjectScriptIcon } from "./project.ts";
 import type { ProjectScopedServerSettingKey, ServerSettings } from "./settings.ts";
 
@@ -147,6 +148,12 @@ export const T3ProjectFile = Schema.Struct({
         description: "Project scripts shared with everyone who opens this repository in T3 Code.",
       })
       .check(Schema.isMaxLength(T3_PROJECT_FILE_MAX_SCRIPTS)),
+  ),
+  harnessSandbox: Schema.optionalKey(
+    T3ProjectFileHarnessSandbox.annotate({
+      description:
+        "Narrowing-only OS-level harness sandbox constraints for this repository. Checked-in t3.json may tighten sandboxing (enable, lockdown, restrict network, mask/deny paths) but can never widen host grants or disable an enabled sandbox.",
+    }),
   ),
 }).annotate({
   title: "T3 project file",
